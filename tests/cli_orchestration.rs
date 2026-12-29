@@ -4,13 +4,22 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use support::{unique_temp_root, write_hex_checkpoint};
+use support::{PARSER_HEX_FIXTURE, decode_hex_fixture, unique_temp_root, write_hex_checkpoint};
 
 fn run_cli(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_xai-dissect"))
         .args(args)
         .output()
         .expect("run xai-dissect")
+}
+
+fn run_dissect_cli(ckpt: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_xai-dissect"))
+        .env("RUST_LOG", "off")
+        .args(["dissect", utf8(ckpt)])
+        .args(args)
+        .output()
+        .expect("run dissect")
 }
 
 fn assert_cli_ok(label: &str, args: &[&str]) {
@@ -129,10 +138,10 @@ fn routing_saaq_and_dissect_succeed_against_hex_fixture() {
 }
 
 #[test]
-fn dissect_warns_and_succeeds_when_one_shard_is_corrupt() {
+fn dissect_warns_by_default_and_fails_in_strict_mode_for_mixed_shards() {
     let ckpt = write_hex_checkpoint("cli-dissect-mixed");
     fs::write(ckpt.join("tensor0001.pkl"), b"not-a-pickle").expect("write garbage shard");
-    let output = run_cli(&["dissect", utf8(&ckpt)]);
+    let output = run_dissect_cli(&ckpt, &[]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{stderr}");
@@ -141,6 +150,17 @@ fn dissect_warns_and_succeeds_when_one_shard_is_corrupt() {
         "{stderr}"
     );
     assert!(stdout.contains("tensor0000.pkl"), "{stdout}");
+
+    let strict = run_dissect_cli(&ckpt, &["--require-all-shards"]);
+    let stderr = String::from_utf8_lossy(&strict.stderr);
+    assert!(!strict.status.success(), "{stderr}");
+    assert!(
+        stderr.lines().any(|line| {
+            line.contains("selected=2, parsed=1, failed=1") && line.contains("tensor0001.pkl")
+        }),
+        "{stderr}"
+    );
+    assert_eq!(strict.stdout, output.stdout);
     let _ = fs::remove_dir_all(ckpt);
 }
 
@@ -150,7 +170,7 @@ fn dissect_exits_nonzero_when_every_selected_shard_is_corrupt() {
     fs::create_dir_all(&ckpt).expect("create checkpoint dir");
     fs::write(ckpt.join("tensor0000.pkl"), b"not-a-pickle").expect("write shard");
     fs::write(ckpt.join("tensor0001.pkl"), b"also-garbage").expect("write shard");
-    let output = run_cli(&["dissect", utf8(&ckpt)]);
+    let output = run_dissect_cli(&ckpt, &[]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
     assert!(
@@ -160,7 +180,93 @@ fn dissect_exits_nonzero_when_every_selected_shard_is_corrupt() {
     assert!(stderr.contains("tensor0000.pkl"), "{stderr}");
     assert!(stderr.contains("tensor0001.pkl"), "{stderr}");
     assert!(stderr.contains("warn:"), "{stderr}");
+
+    let strict = run_dissect_cli(&ckpt, &["--require-all-shards"]);
+    let stderr = String::from_utf8_lossy(&strict.stderr);
+    assert!(!strict.status.success(), "{stderr}");
+    assert!(
+        stderr.lines().any(|line| {
+            line.contains("selected=2, parsed=0, failed=2")
+                && line.contains("tensor0000.pkl")
+                && line.contains("tensor0001.pkl")
+        }),
+        "{stderr}"
+    );
     let _ = fs::remove_dir_all(ckpt);
+}
+
+#[test]
+fn dissect_succeeds_in_both_modes_when_all_shards_parse() {
+    let ckpt = write_hex_checkpoint("cli-dissect-all-valid");
+    fs::copy(ckpt.join("tensor0000.pkl"), ckpt.join("tensor0001.pkl")).expect("copy valid shard");
+    let default = run_dissect_cli(&ckpt, &[]);
+    let strict = run_dissect_cli(&ckpt, &["--require-all-shards"]);
+    for output in [&default, &strict] {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("tensor0000.pkl"), "{stdout}");
+        assert!(stdout.contains("tensor0001.pkl"), "{stdout}");
+    }
+    assert_eq!(strict.stdout, default.stdout);
+    let _ = fs::remove_dir_all(ckpt);
+}
+
+#[test]
+fn dissect_strict_checks_only_shards_selected_by_prefix() {
+    let ckpt = write_hex_checkpoint("cli-dissect-prefix");
+    fs::rename(ckpt.join("tensor0000.pkl"), ckpt.join("chosen0000.pkl"))
+        .expect("rename valid shard");
+    fs::write(ckpt.join("tensor0000.pkl"), b"not-a-pickle").expect("write excluded shard");
+    let output = run_dissect_cli(&ckpt, &["--prefix", "chosen", "--require-all-shards"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stderr.contains("tensor0000.pkl"), "{stderr}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("chosen0000.pkl"), "{stdout}");
+    let _ = fs::remove_dir_all(ckpt);
+}
+
+#[test]
+fn dissect_strict_sorts_shards_before_limiting() {
+    let ckpt = tempfile::tempdir().expect("create checkpoint dir");
+    fs::write(ckpt.path().join("tensor0002.pkl"), b"not-a-pickle").expect("write excluded shard");
+    let valid = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    fs::write(ckpt.path().join("tensor0001.pkl"), &valid).expect("write second shard");
+    fs::write(ckpt.path().join("tensor0000.pkl"), &valid).expect("write first shard");
+
+    let output = run_dissect_cli(ckpt.path(), &["--limit", "1", "--require-all-shards"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stderr.contains("tensor0002.pkl"), "{stderr}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("tensor0000.pkl"), "{stdout}");
+    assert!(!stdout.contains("tensor0001.pkl"), "{stdout}");
+}
+
+#[test]
+fn dissect_preserves_empty_selection_and_missing_prefix_in_both_modes() {
+    let ckpt = tempfile::tempdir().expect("create checkpoint dir");
+    fs::write(ckpt.path().join("tensor0000.pkl"), b"not-a-pickle").expect("write unselected shard");
+    for mode in [None, Some("--require-all-shards")] {
+        let mut args = vec!["--limit", "0"];
+        args.extend(mode);
+        let empty = run_dissect_cli(ckpt.path(), &args);
+        let stderr = String::from_utf8_lossy(&empty.stderr);
+        assert!(empty.status.success(), "{stderr}");
+        assert!(empty.stdout.is_empty());
+        assert!(!stderr.contains("tensor0000.pkl"), "{stderr}");
+
+        args.extend(["--prefix", "missing"]);
+        let no_match = run_dissect_cli(ckpt.path(), &args);
+        let stderr = String::from_utf8_lossy(&no_match.stderr);
+        assert!(!no_match.status.success(), "{stderr}");
+        assert!(stderr.contains("no shards found"), "{stderr}");
+        assert!(stderr.contains("with prefix 'missing'"), "{stderr}");
+    }
 }
 
 #[test]

@@ -396,6 +396,7 @@ fn inspect_commands(
             path: PathBuf::from("/tmp/ckpt"),
             limit: Some(1),
             prefix: "tensor".into(),
+            require_all_shards: false,
         },
         Command::Inventory {
             scan: scan.clone(),

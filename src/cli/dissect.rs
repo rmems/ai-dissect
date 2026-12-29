@@ -11,12 +11,27 @@ use comfy_table::{Cell, ContentArrangement, Table, presets::UTF8_FULL};
 
 use xai_dissect::parser::{self, RawTensor};
 
-pub(crate) fn run_dissect(path: &Path, limit: Option<usize>, prefix: &str) -> Result<()> {
+pub(crate) fn run_dissect(
+    path: &Path,
+    limit: Option<usize>,
+    prefix: &str,
+    require_all_shards: bool,
+) -> Result<()> {
     let shards = collect_shards(path, limit, prefix)?;
     let failures: Vec<String> = shards
         .iter()
         .filter_map(|shard| shard_failure(shard))
         .collect();
+    if require_all_shards && !failures.is_empty() {
+        let selected = shards.len();
+        let failed = failures.len();
+        let parsed = selected - failed;
+        bail!(
+            "--require-all-shards failed under {} (selected={selected}, parsed={parsed}, failed={failed}): {}",
+            path.display(),
+            failures.join("; ")
+        );
+    }
     ensure_one_shard_parsed(path, shards.len(), &failures)
 }
 
@@ -152,11 +167,13 @@ mod tests {
     #[test]
     fn dissect_hex_fixture_prints_tensor_table() {
         let root = write_dissect_hex_fixture();
-        run_dissect(root.path(), Some(1), "tensor").expect("dissect hex fixture");
-        run_dissect(root.path(), None, "tensor").expect("dissect includes unreadable shard warn");
-        let empty = run_dissect(root.path(), Some(0), "missing").unwrap_err();
+        run_dissect(root.path(), Some(1), "tensor", false).expect("dissect hex fixture");
+        run_dissect(root.path(), None, "tensor", false)
+            .expect("dissect includes unreadable shard warn");
+        let empty = run_dissect(root.path(), Some(0), "missing", false).unwrap_err();
         assert!(format!("{empty:#}").contains("no shards found"));
-        let not_dir = run_dissect(&root.path().join("tensor0000.pkl"), None, "tensor").unwrap_err();
+        let not_dir =
+            run_dissect(&root.path().join("tensor0000.pkl"), None, "tensor", false).unwrap_err();
         assert!(format!("{not_dir:#}").contains("is not a directory"));
     }
 
@@ -166,7 +183,7 @@ mod tests {
         fs::write(root.path().join("tensor0000.pkl"), b"not-a-pickle").expect("write shard");
         fs::write(root.path().join("tensor0001.pkl"), b"also-garbage").expect("write shard");
 
-        let err = run_dissect(root.path(), None, "tensor").unwrap_err();
+        let err = run_dissect(root.path(), None, "tensor", false).unwrap_err();
         let msg = format!("{err:#}");
         assert!(
             msg.contains("every selected shard failed to parse"),
@@ -185,7 +202,7 @@ mod tests {
         fs::write(root.path().join("tensor0000.pkl"), b"not-a-pickle").expect("overwrite shard");
         fs::write(root.path().join("tensor0001.pkl"), valid).expect("write later valid shard");
 
-        let err = run_dissect(root.path(), Some(1), "tensor").unwrap_err();
+        let err = run_dissect(root.path(), Some(1), "tensor", false).unwrap_err();
         let msg = format!("{err:#}");
         assert!(
             msg.contains("every selected shard failed to parse"),
@@ -195,12 +212,12 @@ mod tests {
         assert!(msg.contains("tensor0000.pkl"), "{msg}");
         assert!(!msg.contains("tensor0001.pkl"), "{msg}");
 
-        run_dissect(root.path(), None, "tensor").expect("later valid shard still parses");
+        run_dissect(root.path(), None, "tensor", false).expect("later valid shard still parses");
     }
 
     #[test]
     fn dissect_limit_zero_selects_nothing_and_succeeds() {
         let root = write_hex_checkpoint("dissect-limit-zero");
-        run_dissect(root.path(), Some(0), "tensor").expect("limit 0 selects no shards");
+        run_dissect(root.path(), Some(0), "tensor", false).expect("limit 0 selects no shards");
     }
 }
