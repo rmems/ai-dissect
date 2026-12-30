@@ -1,0 +1,16 @@
+{
+  "source": "rmems/ai-dissect/tests/fixtures/parser/single_f32_tensor.pkl.hex",
+  "source_revision": "bdb9affde5ec2a92e85ac2103f2efd8e3ea1ad41",
+  "variant": "synthetic/single-f32-2x4-v1",
+  "format": "pickle-protocol-4",
+  "checkpoint_sha256": "22db04e0f463f2d77178be1b775044867996efd49fd71a34d9ebfc3f699ec0fa",
+  "tensor": {
+    "shard_ordinal": 0,
+    "in_shard_index": 0,
+    "dtype": "f32",
+    "shape": [2, 4],
+    "offset": 145,
+    "nbytes": 32
+  },
+  "values": [1, 2, 3, 4, 5, 6, 7, 8]
+}

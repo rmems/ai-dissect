@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "hypothesis_id": "SYNTHETIC-INVENTORY-001",
+  "run_id": "cpu-replay-001",
+  "checkpoint": {
+    "source": "rmems/ai-dissect/tests/fixtures/parser/single_f32_tensor.pkl.hex",
+    "source_revision": "bdb9affde5ec2a92e85ac2103f2efd8e3ea1ad41",
+    "variant": "synthetic/single-f32-2x4-v1",
+    "format": "pickle-protocol-4",
+    "checkpoint_sha256": "22db04e0f463f2d77178be1b775044867996efd49fd71a34d9ebfc3f699ec0fa",
+    "tensor": {
+      "shard_ordinal": 0,
+      "in_shard_index": 0,
+      "dtype": "f32",
+      "shape": [2, 4],
+      "offset": 145,
+      "nbytes": 32
+    }
+  },
+  "input_sha256": "af7de0621354bafceb193edf0fcf5d421cf21de7146580062fff53c7907f54e5",
+  "reference_sha256": "949669de2ca937fa698c38ef3aa86418d95ca837035d307eeffa611725098f96",
+  "code_revision": "9ec0de193f40c69712440dcc63e9fb9aac184ae8",
+  "command": ["xai-dissect", "inventory", "sample", "--json", "inventory.json"],
+  "deterministic": true,
+  "runtime": "Windows x86_64, xai-dissect 0.1.1 debug, rustc 1.99.1, Cargo.lock, Python 3.15.0",
+  "hardware": "AMD Ryzen 9 9950X, CPU only",
+  "controls": ["strict_inventory", "known_answer"],
+  "contributor": "OpenAI Codex, synthetic replay and independent reference check",
+  "limitations": "One synthetic tensor. Role unverified. No model execution or cross-format comparison.",
+  "report": {
+    "schema_version": 2,
+    "sha256": "7901fb9f8ea14bcf2b4ea5d8b0724f9acbf7dd352f4d082b932e4d0552b6d7d4"
+  },
+  "claims": {
+    "shape": {"class": "static", "prediction": [2, 4], "observed": [2, 4], "outcome": "positive"},
+    "role": {"class": "inferred", "prediction": null, "observed": "token_embedding", "outcome": "inconclusive"},
+    "fp16_payload_bytes": {"class": "simulated", "prediction": 32, "observed": 16, "outcome": "negative"},
+    "numeric_parity": {"class": "common_source_numeric", "prediction": true, "observed": true, "outcome": "positive"}
+  }
+}

@@ -1,0 +1,161 @@
+"""Offline evidence v1 for the synthetic inventory-v2 replay. Python 3.10+."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURES = ROOT / "tests/fixtures"
+EVIDENCE = FIXTURES / "evidence"
+REFERENCE = "949669de2ca937fa698c38ef3aa86418d95ca837035d307eeffa611725098f96"
+COMMAND = ["xai-dissect", "inventory", "sample", "--json", "inventory.json"]
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def unique_object(items):
+    result = dict(items)
+    require(len(items) == len(result), "duplicate JSON key")
+    return result
+
+
+def load(data):
+    return json.loads(data, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+
+
+def invalid_constant(_):
+    raise ValueError("non-finite JSON number")
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def fields(obj, names, label):
+    require(type(obj) is dict and set(obj) == set(names.split()), f"invalid {label} fields")
+
+
+def replay(shard):
+    # Only run the local binary with fixed arguments. Never execute record content.
+    target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
+    binary = target / "debug" / ("xai-dissect.exe" if os.name == "nt" else "xai-dissect")
+    with tempfile.TemporaryDirectory() as work:
+        sample = Path(work) / "sample"
+        sample.mkdir()
+        (sample / "tensor0000.pkl").write_bytes(shard)
+        subprocess.run([binary, *COMMAND[1:]], cwd=work, check=True,
+                       env={**os.environ, "XAI_DISSECT_SENTRY": "0"},
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        report = load((Path(work) / "inventory.json").read_bytes())
+    for row in report["tensors"] + report["shard_parse_summaries"]:
+        row["shard_path"] = row["shard_path"].replace("\\", "/")
+    return report
+
+
+def check_claims(claims, tensor, payload, reference):
+    # Each supported metric has exactly one evidence class. No runtime producer exists.
+    facts = {
+        "shape": ("static", tensor["shape"]),
+        "role": ("inferred", tensor["kind"]["kind"]),
+        "fp16_payload_bytes": ("simulated", len(payload) // 4 * 2),
+    }
+    require(type(claims) is dict and claims, "missing claims")
+    for metric, claim in claims.items():
+        require(metric in facts or metric == "numeric_parity", "unsupported metric")
+        fields(claim, "class prediction observed outcome", metric)
+        if metric == "numeric_parity":
+            # Independent little-endian decode against the pinned known-answer vector.
+            observed = list(struct.unpack("<8f", payload)) == reference["values"]
+            kind = "common_source_numeric"
+            require(claim["prediction"] is True, "parity requires a match prediction")
+        else:
+            kind, observed = facts[metric]
+        require(claim["class"] == kind, f"unsupported evidence class for {metric}")
+        require(canonical(claim["observed"]) == canonical(observed), f"{metric} mismatch")
+        prediction = claim["prediction"]
+        if prediction is None:
+            outcome = "inconclusive"
+        else:
+            require(type(prediction) is type(observed), f"invalid prediction for {metric}")
+            if metric == "shape":
+                require(prediction and all(type(n) is int and n > 0 for n in prediction),
+                        "invalid shape prediction")
+            if metric == "role":
+                require(prediction.strip(), "empty role prediction")
+            if metric == "fp16_payload_bytes":
+                require(prediction > 0, "invalid byte prediction")
+            outcome = "positive" if observed == prediction else "negative"
+        require(claim["outcome"] == outcome, f"inconsistent {metric} outcome")
+
+
+def check_inputs(record, shard, sidecar):
+    fields(record, "schema_version hypothesis_id run_id checkpoint input_sha256 "
+           "reference_sha256 code_revision command deterministic runtime hardware "
+           "controls contributor limitations report claims", "record")
+    require(canonical(record["schema_version"]) == b"1", "unsupported evidence schema")
+    for key in ("hypothesis_id", "run_id", "runtime", "hardware", "contributor", "limitations"):
+        value = record[key]
+        require(type(value) is str and value.strip(), f"missing {key}")
+    require(record["code_revision"] == "9ec0de193f40c69712440dcc63e9fb9aac184ae8",
+            "wrong baseline code revision")
+    require(record["command"] == COMMAND and record["deterministic"] is True,
+            "unexpected replay settings")
+    require(record["controls"] == ["strict_inventory", "known_answer"],
+            "missing controls")
+
+    require(digest(sidecar) == record["reference_sha256"] == REFERENCE,
+            "reference digest mismatch")
+    reference = load(sidecar)
+    require(digest(shard) == reference["checkpoint_sha256"], "checkpoint digest mismatch")
+    checkpoint = {key: value for key, value in reference.items() if key != "values"}
+    require(canonical(record["checkpoint"]) == canonical(checkpoint),
+            "checkpoint source, encoding or identity mismatch")
+
+    return reference
+
+
+def check_report(record, shard, reference, report):
+    require(canonical(report["schema_version"]) == b"2", "unsupported inventory schema")
+    require(report["skipped_anchor_count"] == 0 and len(report["tensors"]) == 1,
+            "incomplete inventory")
+    tensor = report["tensors"][0]
+    signature = {key: tensor[key] for key in reference["tensor"]}
+    require(canonical(signature) == canonical(reference["tensor"]), "tensor mismatch")
+    expected = {"schema_version": 2, "sha256": digest(canonical(report))}
+    require(canonical(record["report"]) == canonical(expected), "report mismatch")
+    start = tensor["offset"]
+    payload = shard[start:start + tensor["nbytes"]]
+    require(record["input_sha256"] == digest(payload), "input digest mismatch")
+    check_claims(record["claims"], tensor, payload, reference)
+
+
+def main(path):
+    record = load(path.read_bytes())
+    shard = bytes.fromhex((FIXTURES / "parser/single_f32_tensor.pkl.hex").read_text())
+    sidecar = (EVIDENCE / "reference.json").read_bytes()
+    reference = check_inputs(record, shard, sidecar)
+    first = replay(shard)
+    check_report(record, shard, reference, first)
+    require(canonical(first) == canonical(replay(shard)), "inventory replay drift")
+    print("Evidence v1 verified, two identical inventory scans")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        sys.exit("usage: validate_evidence.py RECORD.json")
+    try:
+        main(Path(sys.argv[1]))
+    except (ValueError, KeyError, TypeError, OSError, subprocess.CalledProcessError) as error:
+        sys.exit(f"Evidence rejected: {error}")

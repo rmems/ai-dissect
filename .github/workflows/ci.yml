@@ -50,6 +50,9 @@ jobs:
       - name: Run tests
         run: cargo test --locked
 
+      - name: Replay synthetic research evidence (CPU)
+        run: python3 -B scripts/test_validate_evidence.py
+
       - name: Clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
 
