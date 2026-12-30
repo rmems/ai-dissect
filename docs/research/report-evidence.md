@@ -24,7 +24,8 @@ command twice in separate directories, with Sentry disabled. It never unpickles
 data or executes a command from the record. Each scan must yield identical JSON
 after sorting object keys, using compact separators and normalizing Windows
 shard path separators to `/`. Array order is significant. The SHA-256 of that
-UTF-8 representation must match the recorded report digest. No timestamps,
+UTF-8 representation must match both the recorded report digest and the
+baseline digest pinned independently in the validator. No timestamps,
 host paths or random identifiers enter the comparison.
 
 ## Evidence v1
@@ -65,7 +66,9 @@ unsupported claims. Leave runtime gates unknown.
 Equality with the prediction gives a positive outcome, disagreement gives a
 negative outcome, and a null prediction records an inconclusive result.
 Parity always tests a positive match prediction. Its observation must be
-verified even for a negative result.
+verified even for a negative result. Every replay checks the known-answer
+vector. If it differs, the record must explicitly report negative numeric
+parity, even when the structural observations still agree.
 
 The [research charter](https://linear.app/rpd-34/document/scientific-model-analysis-research-charter-model-portfolio-and-9844435e1b07)
 records a Qwen2.5-0.5B-Instruct V-projection difference beyond the Q8_0

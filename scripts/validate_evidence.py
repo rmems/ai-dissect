@@ -3,16 +3,18 @@
 import hashlib
 import json
 import os
-from pathlib import Path
 import struct
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests/fixtures"
 EVIDENCE = FIXTURES / "evidence"
 REFERENCE = "949669de2ca937fa698c38ef3aa86418d95ca837035d307eeffa611725098f96"
+# Canonical inventory from the pinned producer revision, independent of the record.
+INVENTORY_SHA256 = "7901fb9f8ea14bcf2b4ea5d8b0724f9acbf7dd352f4d082b932e4d0552b6d7d4"
 COMMAND = ["xai-dissect", "inventory", "sample", "--json", "inventory.json"]
 
 
@@ -57,7 +59,7 @@ def replay(shard):
         (sample / "tensor0000.pkl").write_bytes(shard)
         subprocess.run([binary, *COMMAND[1:]], cwd=work, check=True,
                        env={**os.environ, "XAI_DISSECT_SENTRY": "0"},
-                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                       stdout=subprocess.DEVNULL)
         report = load((Path(work) / "inventory.json").read_bytes())
     for row in report["tensors"] + report["shard_parse_summaries"]:
         row["shard_path"] = row["shard_path"].replace("\\", "/")
@@ -72,12 +74,15 @@ def check_claims(claims, tensor, payload, reference):
         "fp16_payload_bytes": ("simulated", len(payload) // 4 * 2),
     }
     require(type(claims) is dict and claims, "missing claims")
+    # Run the required control even for records that only claim structural results.
+    require(len(payload) == struct.calcsize("<8f"), "invalid known-answer payload size")
+    parity = list(struct.unpack("<8f", payload)) == reference["values"]
+    require(parity or "numeric_parity" in claims, "unreported known-answer mismatch")
     for metric, claim in claims.items():
         require(metric in facts or metric == "numeric_parity", "unsupported metric")
         fields(claim, "class prediction observed outcome", metric)
         if metric == "numeric_parity":
-            # Independent little-endian decode against the pinned known-answer vector.
-            observed = list(struct.unpack("<8f", payload)) == reference["values"]
+            observed = parity
             kind = "common_source_numeric"
             require(claim["prediction"] is True, "parity requires a match prediction")
         else:
@@ -90,7 +95,7 @@ def check_claims(claims, tensor, payload, reference):
         else:
             require(type(prediction) is type(observed), f"invalid prediction for {metric}")
             if metric == "shape":
-                require(prediction and all(type(n) is int and n > 0 for n in prediction),
+                require(all(type(n) is int and n >= 0 for n in prediction),
                         "invalid shape prediction")
             if metric == "role":
                 require(prediction.strip(), "empty role prediction")
@@ -133,7 +138,8 @@ def check_report(record, shard, reference, report):
     tensor = report["tensors"][0]
     signature = {key: tensor[key] for key in reference["tensor"]}
     require(canonical(signature) == canonical(reference["tensor"]), "tensor mismatch")
-    expected = {"schema_version": 2, "sha256": digest(canonical(report))}
+    require(digest(canonical(report)) == INVENTORY_SHA256, "baseline inventory digest mismatch")
+    expected = {"schema_version": 2, "sha256": INVENTORY_SHA256}
     require(canonical(record["report"]) == canonical(expected), "report mismatch")
     start = tensor["offset"]
     payload = shard[start:start + tensor["nbytes"]]

@@ -1,4 +1,4 @@
-"""CPU contract tests. Run with unittest discovery from the repository root."""
+"""CPU contract tests. Run python3 -B scripts/test_validate_evidence.py from the repository root."""
 
 import copy
 import unittest
@@ -26,9 +26,11 @@ class EvidenceTests(unittest.TestCase):
         evidence.main(self.path)
 
     def test_replay_drift(self):
-        with patch.object(evidence, "replay", side_effect=[self.report, {}]):
-            with self.assertRaisesRegex(ValueError, "replay drift"):
-                evidence.main(self.path)
+        with (
+            patch.object(evidence, "replay", side_effect=[self.report, {}]),
+            self.assertRaisesRegex(ValueError, "replay drift"),
+        ):
+            evidence.main(self.path)
 
     def test_invalid_records(self):
         cases = evidence.load((evidence.EVIDENCE / "invalid.json").read_bytes())
@@ -72,15 +74,39 @@ class EvidenceTests(unittest.TestCase):
                 report = dict(self.report, **{key: value})
                 self.validate(self.record, self.shard, self.sidecar, report)
 
+    def test_self_consistent_report_drift(self):
+        report = copy.deepcopy(self.report)
+        report["totals"]["total_elements"] += 1
+        record = copy.deepcopy(self.record)
+        record["report"]["sha256"] = evidence.digest(evidence.canonical(report))
+        with self.assertRaisesRegex(ValueError, "baseline inventory digest"):
+            self.validate(record, self.shard, self.sidecar, report)
+
+    def test_shape_predictions(self):
+        for shape in ([], [0, 4], [True, 4], [-1, 4]):
+            with self.subTest(shape=shape):
+                record = copy.deepcopy(self.record)
+                record["claims"]["shape"].update(prediction=shape, outcome="negative")
+                if shape in ([], [0, 4]):
+                    self.validate(record, self.shard, self.sidecar, self.report)
+                else:
+                    with self.assertRaisesRegex(ValueError, "invalid shape prediction"):
+                        self.validate(record, self.shard, self.sidecar, self.report)
+
     def test_qwen25_negative_control(self):
         # Synthetic analogue of the V-projection discrepancy. Isolate the numeric
         # comparison even though a real byte change would also fail the hash gate.
         reference = evidence.load(self.sidecar)
         tensor = self.report["tensors"][0]
         payload = self.shard[tensor["offset"]:][:tensor["nbytes"]]
-        reference["values"][0] += 1
         claims = copy.deepcopy(self.record["claims"])
-        evidence.check_claims({"shape": claims["shape"]}, tensor, payload, reference)
+        structural = {"shape": claims["shape"]}
+        evidence.check_claims(structural, tensor, payload, reference)
+        with self.assertRaisesRegex(ValueError, "payload size"):
+            evidence.check_claims(structural, tensor, payload[:-1], reference)
+        reference["values"][0] += 1
+        with self.assertRaisesRegex(ValueError, "unreported known-answer mismatch"):
+            evidence.check_claims(structural, tensor, payload, reference)
         with self.assertRaisesRegex(ValueError, "numeric_parity mismatch"):
             evidence.check_claims(claims, tensor, payload, reference)
         claims["numeric_parity"].update(observed=False, outcome="negative")
