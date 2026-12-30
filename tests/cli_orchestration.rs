@@ -231,6 +231,31 @@ fn dissect_strict_counts_shards_with_skipped_tensor_anchors_as_failed() {
 }
 
 #[test]
+fn dissect_strict_accepts_dtype_like_bytes_in_tensor_payload() {
+    let ckpt = tempfile::tempdir().expect("create checkpoint dir");
+    let mut valid = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let payload_start = valid
+        .windows(2)
+        .rposition(|window| window == [b'C', 32])
+        .expect("fixture payload length")
+        + 2;
+    // Change one f32 value while leaving the pickle structure and shape intact.
+    valid[payload_start..payload_start + 4].copy_from_slice(b"\x8c\x02f4");
+    fs::write(ckpt.path().join("tensor0000.pkl"), valid).expect("write shard");
+
+    let default = run_dissect_cli(ckpt.path(), &[]);
+    assert!(default.status.success());
+    assert!(String::from_utf8_lossy(&default.stdout).contains("(2, 4)"));
+    let strict = run_dissect_cli(ckpt.path(), &["--require-all-shards"]);
+    assert!(
+        strict.status.success(),
+        "{}",
+        String::from_utf8_lossy(&strict.stderr)
+    );
+    assert_eq!(strict.stdout, default.stdout);
+}
+
+#[test]
 fn dissect_succeeds_in_both_modes_when_all_shards_parse() {
     let ckpt = write_hex_checkpoint("cli-dissect-all-valid");
     fs::copy(ckpt.join("tensor0000.pkl"), ckpt.join("tensor0001.pkl")).expect("copy valid shard");

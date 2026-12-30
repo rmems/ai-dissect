@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use comfy_table::{Cell, ContentArrangement, Table, presets::UTF8_FULL};
 
-use xai_dissect::parser::{self, RawTensor};
+use xai_dissect::parser::{self, RawTensor, ShardDissection, SkippedAnchor};
 
 pub(crate) fn run_dissect(
     path: &Path,
@@ -93,16 +93,33 @@ fn shard_failure(shard: &Path, require_all_shards: bool) -> Option<String> {
         Err(error) => return Some(warn_shard_failure(shard, &format!("{error:#}"))),
     };
     print_entries(shard, &parsed.tensors);
-    if require_all_shards && let Some(first) = parsed.skipped_anchors.first() {
-        let detail = format!(
-            "skipped {} tensor anchor(s), first at {:#x}: {}",
-            parsed.skipped_anchors.len(),
-            first.byte_offset,
-            first.error
-        );
-        return Some(warn_shard_failure(shard, &detail));
+    if require_all_shards {
+        let mut skipped = skipped_anchors_outside_payloads(&parsed);
+        if let Some(first) = skipped.next() {
+            let count = 1 + skipped.count();
+            let detail = format!(
+                "skipped {count} tensor anchor(s), first at {:#x}: {}",
+                first.byte_offset, first.error
+            );
+            return Some(warn_shard_failure(shard, &detail));
+        }
     }
     None
+}
+
+fn skipped_anchors_outside_payloads(
+    parsed: &ShardDissection,
+) -> impl Iterator<Item = &SkippedAnchor> {
+    // The parser returns both lists in byte order. Track the furthest payload
+    // end seen so far so overlapping payloads are treated as one range.
+    let mut tensors = parsed.tensors.iter().peekable();
+    let mut payload_end = 0;
+    parsed.skipped_anchors.iter().filter(move |anchor| {
+        while let Some(tensor) = tensors.next_if(|tensor| tensor.offset <= anchor.byte_offset) {
+            payload_end = payload_end.max(tensor.offset + tensor.nbytes);
+        }
+        anchor.byte_offset >= payload_end
+    })
 }
 
 fn warn_shard_failure(shard: &Path, detail: &str) -> String {
