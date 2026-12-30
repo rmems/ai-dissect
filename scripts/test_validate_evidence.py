@@ -1,7 +1,11 @@
 """CPU contract tests. Run python3 -B scripts/test_validate_evidence.py from the repository root."""
 
 import copy
+import os
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import validate_evidence as evidence
@@ -93,6 +97,17 @@ class EvidenceTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "invalid shape prediction"):
                         self.validate(record, self.shard, self.sidecar, self.report)
 
+    def test_fp16_byte_predictions(self):
+        for count in (0, -1, False):
+            with self.subTest(count=count):
+                record = copy.deepcopy(self.record)
+                record["claims"]["fp16_payload_bytes"].update(prediction=count, outcome="negative")
+                if type(count) is int and count == 0:
+                    self.validate(record, self.shard, self.sidecar, self.report)
+                else:
+                    with self.assertRaisesRegex(ValueError, "invalid .*prediction"):
+                        self.validate(record, self.shard, self.sidecar, self.report)
+
     def test_qwen25_negative_control(self):
         # Synthetic analogue of the V-projection discrepancy. Isolate the numeric
         # comparison even though a real byte change would also fail the hash gate.
@@ -111,6 +126,27 @@ class EvidenceTests(unittest.TestCase):
             evidence.check_claims(claims, tensor, payload, reference)
         claims["numeric_parity"].update(observed=False, outcome="negative")
         evidence.check_claims(claims, tensor, payload, reference)
+
+
+class ReplayDiagnosticTests(unittest.TestCase):
+    def test_missing_binary(self):
+        with tempfile.TemporaryDirectory() as target, patch.dict(
+            os.environ, {"CARGO_TARGET_DIR": target}
+        ):
+            with self.assertRaisesRegex(ValueError, r"replay binary missing.*cargo build --locked"):
+                evidence.replay(b"")
+
+    def test_failed_replay_includes_child_stderr(self):
+        # Use the current Python interpreter as a stand-in for a failing local binary.
+        command = [
+            str(Path(sys.executable).resolve()), "-c",
+            "import sys; sys.stderr.write('synthetic scan failure'); sys.exit(7)",
+        ]
+        with patch.object(evidence, "COMMAND", command), patch.object(
+            evidence, "replay_binary", return_value=Path(sys.executable)
+        ):
+            with self.assertRaisesRegex(ValueError, "replay exited with status 7: synthetic scan failure"):
+                evidence.replay(b"")
 
 
 if __name__ == "__main__":

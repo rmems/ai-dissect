@@ -49,17 +49,37 @@ def fields(obj, names, label):
     require(type(obj) is dict and set(obj) == set(names.split()), f"invalid {label} fields")
 
 
+def replay_binary():
+    target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
+    return target / "debug" / ("xai-dissect.exe" if os.name == "nt" else "xai-dissect")
+
+
 def replay(shard):
     # Only run the local binary with fixed arguments. Never execute record content.
-    target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
-    binary = target / "debug" / ("xai-dissect.exe" if os.name == "nt" else "xai-dissect")
+    binary = replay_binary()
     with tempfile.TemporaryDirectory() as work:
         sample = Path(work) / "sample"
         sample.mkdir()
         (sample / "tensor0000.pkl").write_bytes(shard)
-        subprocess.run([binary, *COMMAND[1:]], cwd=work, check=True,
-                       env={**os.environ, "XAI_DISSECT_SENTRY": "0"},
-                       stdout=subprocess.DEVNULL)
+        try:
+            scan = subprocess.run(
+                [binary, *COMMAND[1:]],
+                cwd=work,
+                env={**os.environ, "XAI_DISSECT_SENTRY": "0"},
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+                check=False,
+            )
+        except FileNotFoundError as error:
+            raise ValueError(
+                f"replay binary missing at {binary}. Run cargo build --locked "
+                "or set CARGO_TARGET_DIR to the existing build directory"
+            ) from error
+        if scan.returncode != 0:
+            message = scan.stderr.strip() or "no stderr"
+            raise ValueError(f"replay exited with status {scan.returncode}: {message}")
         report = load((Path(work) / "inventory.json").read_bytes())
     for row in report["tensors"] + report["shard_parse_summaries"]:
         row["shard_path"] = row["shard_path"].replace("\\", "/")
@@ -100,7 +120,7 @@ def check_claims(claims, tensor, payload, reference):
             if metric == "role":
                 require(prediction.strip(), "empty role prediction")
             if metric == "fp16_payload_bytes":
-                require(prediction > 0, "invalid byte prediction")
+                require(prediction >= 0, "invalid byte prediction")
             outcome = "positive" if observed == prediction else "negative"
         require(claim["outcome"] == outcome, f"inconsistent {metric} outcome")
 
@@ -163,5 +183,5 @@ if __name__ == "__main__":
         sys.exit("usage: validate_evidence.py RECORD.json")
     try:
         main(Path(sys.argv[1]))
-    except (ValueError, KeyError, TypeError, OSError, subprocess.CalledProcessError) as error:
+    except (ValueError, KeyError, TypeError, OSError) as error:
         sys.exit(f"Evidence rejected: {error}")
