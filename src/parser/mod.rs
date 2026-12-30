@@ -49,6 +49,8 @@ use memmap2::Mmap;
 
 use crate::schema::{TensorDType, TensorRole, TensorShape};
 
+mod strict;
+
 // --- Pickle protocol 4 opcodes we touch ------------------------------------
 
 const OP_PROTO: u8 = 0x80;
@@ -127,16 +129,27 @@ pub fn dissect_shard(path: &Path) -> Result<Vec<RawTensor>> {
 
 /// Extract tensors and return structured records for every skipped anchor.
 pub fn dissect_shard_with_diagnostics(path: &Path) -> Result<ShardDissection> {
+    dissect_shard_impl(path, false)
+}
+
+/// Dissect a shard and check the opcode boundaries of its stream, payloads
+/// and diagnostics. The scanner does not evaluate pickle stack semantics.
+pub fn dissect_shard_strict(path: &Path) -> Result<ShardDissection> {
+    dissect_shard_impl(path, true)
+}
+
+fn dissect_shard_impl(path: &Path, strict: bool) -> Result<ShardDissection> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     // Safety: the file is not mutated while the mmap is live.
     let mm = unsafe { Mmap::map(&file) }.with_context(|| format!("mmap {}", path.display()))?;
     let bytes: &[u8] = &mm;
     validate_pickle_proto4(bytes)?;
-    let (tensors, skipped_anchors) = extract_tensors_from_anchors(path, bytes)?;
-    Ok(ShardDissection {
-        tensors,
-        skipped_anchors,
-    })
+    let scan = if strict {
+        strict::scan_dtype_anchors(bytes)?
+    } else {
+        scan_dtype_anchors(bytes)
+    };
+    Ok(extract_tensors_from_anchors(path, bytes, scan))
 }
 
 fn validate_pickle_proto4(bytes: &[u8]) -> Result<()> {
@@ -152,19 +165,18 @@ fn validate_pickle_proto4(bytes: &[u8]) -> Result<()> {
 fn extract_tensors_from_anchors(
     path: &Path,
     bytes: &[u8],
-) -> Result<(Vec<RawTensor>, Vec<SkippedAnchor>)> {
-    let scan = scan_dtype_anchors(bytes);
+    scan: DtypeAnchorScan,
+) -> ShardDissection {
     let mut anchors = scan.anchors;
     anchors.sort_by_key(|a| a.tag_pos);
 
     let mut tensors: Vec<RawTensor> = Vec::with_capacity(anchors.len());
-    let mut skipped_anchors = scan.malformed_postambles;
-    for anchor in &anchors {
+    let mut skipped_anchors = scan.skipped;
+    for anchor in anchors {
+        let tag_pos = anchor.tag_pos;
         match extract_tensor(bytes, anchor) {
             Ok(tensor) => tensors.push(tensor),
-            Err(err) => {
-                record_skipped_anchor(path, &mut skipped_anchors, anchor.tag_pos as u64, &err)
-            }
+            Err(err) => record_skipped_anchor(path, &mut skipped_anchors, tag_pos as u64, &err),
         }
     }
     skipped_anchors.sort_by_key(|skip| skip.byte_offset);
@@ -172,23 +184,38 @@ fn extract_tensors_from_anchors(
     let qw8_sites = find_qw8_sites(bytes);
     assign_qw8_roles(&mut tensors, &qw8_sites);
     tensors.sort_by_key(|tensor| tensor.offset);
-    Ok((tensors, skipped_anchors))
+    ShardDissection {
+        tensors,
+        skipped_anchors,
+    }
 }
 
 // --- Anchor discovery ------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct DtypeAnchor {
     /// Byte index of the `\x8c\x02XX` short_binunicode naming the dtype.
     tag_pos: usize,
-    /// First byte AFTER the 4-byte tag.
-    after_tag: usize,
+    source: AnchorSource,
     dtype: TensorDType,
 }
 
+#[derive(Debug)]
+enum AnchorSource {
+    Raw {
+        after_tag: usize,
+    },
+    Verified {
+        shape: Vec<u64>,
+        offset: u64,
+        nbytes: u64,
+    },
+}
+
+#[derive(Default)]
 struct DtypeAnchorScan {
     anchors: Vec<DtypeAnchor>,
-    malformed_postambles: Vec<SkippedAnchor>,
+    skipped: Vec<SkippedAnchor>,
 }
 
 fn scan_dtype_anchors(bytes: &[u8]) -> DtypeAnchorScan {
@@ -203,7 +230,7 @@ fn scan_dtype_anchors(bytes: &[u8]) -> DtypeAnchorScan {
             if has_dtype_postamble(bytes, after) {
                 anchors.push(DtypeAnchor {
                     tag_pos: pos,
-                    after_tag: after,
+                    source: AnchorSource::Raw { after_tag: after },
                     dtype,
                 });
             } else {
@@ -216,7 +243,7 @@ fn scan_dtype_anchors(bytes: &[u8]) -> DtypeAnchorScan {
     }
     DtypeAnchorScan {
         anchors,
-        malformed_postambles,
+        skipped: malformed_postambles,
     }
 }
 
@@ -246,9 +273,19 @@ fn has_dtype_postamble(bytes: &[u8], after_tag: usize) -> bool {
 
 // --- Per-anchor extraction -------------------------------------------------
 
-fn extract_tensor(bytes: &[u8], anchor: &DtypeAnchor) -> Result<RawTensor> {
-    let shape_dims = parse_shape_backward(bytes, anchor.tag_pos)?;
-    let (offset, nbytes) = find_payload_forward(bytes, anchor.after_tag)?;
+fn extract_tensor(bytes: &[u8], anchor: DtypeAnchor) -> Result<RawTensor> {
+    let (shape_dims, offset, nbytes) = match anchor.source {
+        AnchorSource::Raw { after_tag } => {
+            let shape = parse_shape_backward(bytes, anchor.tag_pos)?;
+            let (offset, nbytes) = find_payload_forward(bytes, after_tag)?;
+            (shape, offset, nbytes)
+        }
+        AnchorSource::Verified {
+            shape,
+            offset,
+            nbytes,
+        } => (shape, offset, nbytes),
+    };
     let expected = checked_tensor_nbytes(anchor.dtype, &shape_dims)?;
     if expected != nbytes {
         return Err(anyhow!(

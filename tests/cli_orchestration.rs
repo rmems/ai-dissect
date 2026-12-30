@@ -254,10 +254,145 @@ fn pack_two_fixture_tensors(first: &[u8], second: &[u8]) -> Vec<u8> {
     }
     body.extend_from_slice(b"t.");
 
-    let mut stream = b"\x80\x04\x95".to_vec();
-    stream.extend_from_slice(&(body.len() as u64).to_le_bytes());
-    stream.extend(body);
+    framed_pickle(&[&body])
+}
+
+fn framed_pickle(frames: &[&[u8]]) -> Vec<u8> {
+    let mut stream = b"\x80\x04".to_vec();
+    for frame in frames {
+        stream.push(0x95);
+        stream.extend_from_slice(&(frame.len() as u64).to_le_bytes());
+        stream.extend_from_slice(frame);
+    }
     stream
+}
+
+#[test]
+fn dissect_strict_requires_a_complete_stream_and_a_stop_opcode() {
+    let ckpt = tempfile::tempdir().expect("create checkpoint dir");
+    let shard = ckpt.path().join("tensor0000.pkl");
+    for bytes in [
+        &b"\x80\x04"[..],
+        b"\x80\x04.",
+        b"\x80\x04C\x02x.", // The period is part of the byte string.
+        b"\x80\x04\x95\x08\x00\x00\x00\x00\x00\x00\x00N.",
+        b"\x80\x04B\x03\x00",
+        b"\x80\x04N.N.",
+    ] {
+        fs::write(&shard, bytes).expect("write incomplete fixture");
+        assert!(run_dissect_cli(ckpt.path(), &[]).status.success());
+        let strict = run_dissect_cli(ckpt.path(), &["--require-all-shards"]);
+        let stderr = String::from_utf8_lossy(&strict.stderr);
+        assert!(!strict.status.success(), "{bytes:?}");
+        assert!(
+            stderr.contains("selected=1, parsed=0, failed=1"),
+            "{stderr}"
+        );
+    }
+    fs::write(shard, b"\x80\x04N.").expect("write complete tensor-free stream");
+    assert!(
+        run_dissect_cli(ckpt.path(), &["--require-all-shards"])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn dissect_strict_respects_frame_boundaries_and_skips_unrelated_operands() {
+    let ckpt = tempfile::tempdir().expect("create checkpoint dir");
+    let shard = ckpt.path().join("tensor0000.pkl");
+    let valid = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let body = &valid[11..valid.len() - 1];
+    let data = body.windows(2).rposition(|w| w == [b'C', 32]).unwrap();
+    let shape = body
+        .windows(5)
+        .position(|w| w == b"K\x02K\x04\x86")
+        .unwrap();
+    let tag = body.windows(4).position(|w| w == b"\x8c\x02f4").unwrap();
+    // Split between dimensions, before the dtype, and before the payload.
+    // The extra bytes and string are both popped before STOP.
+    let suffix = b"C\x04\x8c\x02f40\x8c\x02i10.";
+    let framed = framed_pickle(&[
+        &body[..shape + 2],
+        &body[shape + 2..tag],
+        &body[tag..data],
+        &body[data..],
+        suffix,
+    ]);
+    fs::write(&shard, framed).expect("write split fixture");
+    let strict = run_dissect_cli(ckpt.path(), &["--require-all-shards"]);
+    assert!(
+        strict.status.success(),
+        "{}",
+        String::from_utf8_lossy(&strict.stderr)
+    );
+    assert!(String::from_utf8_lossy(&strict.stdout).contains("(2, 4)"));
+
+    // A byte string cannot extend out of its frame, even when all of its
+    // bytes are present in the file.
+    let mut crossing = valid;
+    crossing[3..11].copy_from_slice(&((data + 6) as u64).to_le_bytes());
+    fs::write(shard, crossing).expect("write frame crossing");
+    let strict = run_dissect_cli(ckpt.path(), &["--require-all-shards"]);
+    assert!(!strict.status.success());
+    assert!(String::from_utf8_lossy(&strict.stderr).contains("crosses its FRAME boundary"));
+}
+
+#[test]
+fn dissect_strict_rejects_a_payload_claim_extending_into_another_frame() {
+    let ckpt = tempfile::tempdir().expect("create checkpoint dir");
+    let valid = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let body = &valid[11..valid.len() - 1];
+    let mut first = vec![b'('];
+    first.extend_from_slice(body);
+    let mut second = body.to_vec();
+    // Keep the second diagnostic from the review case: a mismatched shape.
+    let second_shape = second
+        .windows(5)
+        .position(|w| w == b"K\x02K\x04\x86")
+        .unwrap();
+    second[second_shape + 3] = 3;
+    second.extend_from_slice(b"t.");
+    let shape = first
+        .windows(5)
+        .position(|w| w == b"K\x02K\x04\x86")
+        .unwrap();
+    let data = first.windows(2).rposition(|w| w == [b'C', 32]).unwrap();
+    // Shape and length agree, but the claimed data runs into the next frame.
+    first[shape + 3] = 26;
+    first[data + 1] = 208;
+    let overlapping = framed_pickle(&[&first, &second]);
+    fs::write(ckpt.path().join("tensor0000.pkl"), overlapping).expect("write overlap fixture");
+    let strict = run_dissect_cli(ckpt.path(), &["--require-all-shards"]);
+    let stderr = String::from_utf8_lossy(&strict.stderr);
+    assert!(!strict.status.success(), "{stderr}");
+    assert!(stderr.contains("crosses its FRAME boundary"), "{stderr}");
+    assert!(
+        stderr.contains("selected=1, parsed=0, failed=1"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn dissect_strict_does_not_borrow_the_next_arrays_payload() {
+    let ckpt = tempfile::tempdir().expect("create checkpoint dir");
+    let valid = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let mut missing = valid.clone();
+    let data = missing.windows(2).rposition(|w| w == [b'C', 32]).unwrap();
+    missing.splice(data..data + 34, *b"N");
+    let partial = pack_two_fixture_tensors(&missing, &valid);
+    fs::write(ckpt.path().join("tensor0000.pkl"), partial).expect("write partial fixture");
+
+    let strict = run_dissect_cli(ckpt.path(), &["--require-all-shards"]);
+    let stderr = String::from_utf8_lossy(&strict.stderr);
+    assert!(!strict.status.success(), "{stderr}");
+    assert!(stderr.contains("missing ndarray payload"), "{stderr}");
+    assert!(
+        stderr.contains("selected=1, parsed=0, failed=1"),
+        "{stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&strict.stdout);
+    assert_eq!(stdout.matches("(2, 4)").count(), 1, "{stdout}");
 }
 
 #[test]
@@ -341,17 +476,17 @@ fn dissect_strict_sorts_shards_before_limiting() {
 fn dissect_preserves_empty_selection_and_missing_prefix_in_both_modes() {
     let ckpt = tempfile::tempdir().expect("create checkpoint dir");
     fs::write(ckpt.path().join("tensor0000.pkl"), b"not-a-pickle").expect("write unselected shard");
-    for mode in [None, Some("--require-all-shards")] {
-        let mut args = vec!["--limit", "0"];
-        args.extend(mode);
-        let empty = run_dissect_cli(ckpt.path(), &args);
+    for mode in [&[][..], &["--require-all-shards"][..]] {
+        let empty = run_dissect_cli(ckpt.path(), &[mode, &["--limit", "0"]].concat());
         let stderr = String::from_utf8_lossy(&empty.stderr);
         assert!(empty.status.success(), "{stderr}");
         assert!(empty.stdout.is_empty());
         assert!(!stderr.contains("tensor0000.pkl"), "{stderr}");
 
-        args.extend(["--prefix", "missing"]);
-        let no_match = run_dissect_cli(ckpt.path(), &args);
+        let no_match = run_dissect_cli(
+            ckpt.path(),
+            &[mode, &["--limit", "0", "--prefix", "missing"]].concat(),
+        );
         let stderr = String::from_utf8_lossy(&no_match.stderr);
         assert!(!no_match.status.success(), "{stderr}");
         assert!(stderr.contains("no shards found"), "{stderr}");
