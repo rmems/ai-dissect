@@ -1,0 +1,65 @@
+# RM-185. The owner qualifies the PR head against the current main commit.
+merge_queue:
+  max_parallel_checks: 1
+  queue_controls_comment: false
+
+queue_rules:
+  - name: default
+    merge_method: squash
+    batch_size: 1
+    max_checks_retries: 0
+    queue_conditions: &qualified
+      - base=main
+      - label=mergify-ready
+      - -draft
+      - -closed
+      - -conflict
+      - '#commits-behind=0'
+      - '#review-requested=0'
+      - '#changes-requested-reviews-by=0'
+      - '#review-threads-unresolved=0'
+      - check-success=@github-actions/Rust
+      - check-success=@github-actions/MSRV
+      - check-success=@github-actions/Coverage
+      # This job's release steps belong exclusively to a push to main.
+      - check-skipped=@github-actions/Release observability (Sentry)
+      - check-success=CodeFactor
+      - check-success=@codefactor-io/CodeFactor
+      - check-success=@codacy-production/Codacy Static Code Analysis
+      - 'check-success=@aikido-pr-checks-us/Aikido Security: check code'
+      - 'check-success=@aikido-pr-checks/Aikido Security: check code'
+      - check-success=qlty check
+      - check-success=@qltysh/qlty check
+      - or:
+          - check!=qlty usage
+          - check-success=@qltysh/qlty usage
+          - check-pending=@qltysh/qlty usage
+      - or:
+          - check!=qlty fmt
+          - check-success=@qltysh/qlty fmt
+      # Coverage generation is required. Its upload is soft in ci.yml.
+      - or:
+          - check-success=@codecov/codecov/patch
+          - check!=codecov/patch
+      - check-success=@blocksorg/Blocks PR Review
+      - check-success=@kilo-code-bot/Kilo Code Review
+      - check-success=@coderabbitai/CodeRabbit
+      - check-success=@cubic-dev-ai/cubic · AI code reviewer
+      - check-success=@sourcery-ai/Sourcery review
+      - check-success=@amazon-q-developer/Amazon Q Developer
+      - or:
+          - check-success=@mergestorm-vortex/vortex-v2
+          - check-neutral=@mergestorm-vortex/vortex-v2
+      # Covers the report contents, comment-only reviewers and publisher
+      # checks in docs/merge-queue.md, including an actual Vortex review.
+      - check-success=ai-dissect/reviewed-head
+    merge_conditions: *qualified
+
+commands_restrictions:
+  queue:
+    conditions: &owner_request
+      - sender=rmems
+      - sender-permission>=write
+      - and: *qualified
+  requeue:
+    conditions: *owner_request
