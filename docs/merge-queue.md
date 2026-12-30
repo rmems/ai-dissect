@@ -8,9 +8,10 @@ require separate owner authorization.
 
 The `ai-dissect/reviewed-head` commit status records the owner's review.
 Inventory every account, app and workflow with permission to publish that
-status. A bare status name cannot authenticate its author. If another writer
-can post it, keep the queue on hold until an owner-controlled publisher is
-verified and pinned in both queue and merge conditions.
+status. A bare status name cannot authenticate its author. Qlty has published
+[commit statuses on #91](https://api.github.com/repos/rmems/ai-dissect/commits/40ae638e52a12af029b78b974b2cc8931cfce9d5/statuses).
+Keep this draft out of the queue and keep the opt-in label unprovisioned
+until an owner-controlled publisher is verified and pinned in both stages.
 
 ## Qualify a pull request
 
@@ -30,8 +31,8 @@ verified and pinned in both queue and merge conditions.
    warning from Qlty about analysis minutes is exempt. Verify whether Qlty
    formatting is enabled for this repository and diff. If enabled, require
    its report on the head. Whenever `qlty fmt` appears, it must pass.
-   Require all other applicable analysis results to pass. A missing required review or
-   security scan, a quota block or an unresolved finding holds the PR.
+   Require all other applicable analysis results to pass. A missing required
+   review or security scan, a quota block or an unresolved finding holds the PR.
 4. Read the findings from both Aikido publishers, Codacy, Blocks, Kilo,
    CodeRabbit, cubic, Sourcery, Amazon Q and Vortex. Link completed reviews
    from CodeAnt, Greptile and Codex (code and security) to the same SHA.
