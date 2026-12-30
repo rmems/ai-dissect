@@ -20,7 +20,7 @@ pub(crate) fn run_dissect(
     let shards = collect_shards(path, limit, prefix)?;
     let failures: Vec<String> = shards
         .iter()
-        .filter_map(|shard| shard_failure(shard))
+        .filter_map(|shard| shard_failure(shard, require_all_shards))
         .collect();
     if require_all_shards && !failures.is_empty() {
         let selected = shards.len();
@@ -85,19 +85,27 @@ fn require_shards(shards: &[PathBuf], path: &Path, prefix: &str) -> Result<()> {
     Ok(())
 }
 
-/// `None` when the shard parsed. The returned string is the warning detail
-/// for a shard that did not.
-fn shard_failure(shard: &Path) -> Option<String> {
-    match parser::dissect_shard(shard) {
-        Ok(entries) => {
-            print_entries(shard, &entries);
-            None
-        }
-        Err(error) => Some(warn_unreadable(shard, &format!("{error:#}"))),
+/// Return a failure for unreadable shards and, in strict mode, for shards
+/// with recorded extraction failures. Always show any tensors the parser found.
+fn shard_failure(shard: &Path, require_all_shards: bool) -> Option<String> {
+    let parsed = match parser::dissect_shard_with_diagnostics(shard) {
+        Ok(parsed) => parsed,
+        Err(error) => return Some(warn_shard_failure(shard, &format!("{error:#}"))),
+    };
+    print_entries(shard, &parsed.tensors);
+    if require_all_shards && let Some(first) = parsed.skipped_anchors.first() {
+        let detail = format!(
+            "skipped {} tensor anchor(s), first at {:#x}: {}",
+            parsed.skipped_anchors.len(),
+            first.byte_offset,
+            first.error
+        );
+        return Some(warn_shard_failure(shard, &detail));
     }
+    None
 }
 
-fn warn_unreadable(shard: &Path, detail: &str) -> String {
+fn warn_shard_failure(shard: &Path, detail: &str) -> String {
     eprintln!("warn: {}: {detail}", shard.display());
     format!("{}: {detail}", shard.display())
 }

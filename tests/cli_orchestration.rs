@@ -196,6 +196,41 @@ fn dissect_exits_nonzero_when_every_selected_shard_is_corrupt() {
 }
 
 #[test]
+fn dissect_strict_counts_shards_with_skipped_tensor_anchors_as_failed() {
+    let ckpt = tempfile::tempdir().expect("create checkpoint dir");
+    let valid = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let mut malformed = valid.clone();
+    let payload_len = malformed
+        .windows(2)
+        .rposition(|window| window == [b'C', 32])
+        .expect("fixture payload length");
+    malformed[payload_len + 1] = 31;
+    let partial = [valid.as_slice(), malformed.as_slice()].concat();
+    fs::write(ckpt.path().join("tensor0000.pkl"), valid).expect("write valid shard");
+    fs::write(ckpt.path().join("tensor0001.pkl"), malformed).expect("write malformed shard");
+    fs::write(ckpt.path().join("tensor0002.pkl"), partial).expect("write partial shard");
+
+    let default = run_dissect_cli(ckpt.path(), &[]);
+    assert!(default.status.success());
+    let stdout = String::from_utf8_lossy(&default.stdout);
+    assert!(stdout.contains("(no tensors found)"), "{stdout}");
+
+    let strict = run_dissect_cli(ckpt.path(), &["--require-all-shards"]);
+    let stderr = String::from_utf8_lossy(&strict.stderr);
+    assert!(!strict.status.success(), "{stderr}");
+    assert!(
+        stderr.lines().any(|line| {
+            line.contains("selected=3, parsed=1, failed=2")
+                && line.contains("tensor0001.pkl")
+                && line.contains("tensor0002.pkl")
+                && line.contains("shape/payload mismatch")
+        }),
+        "{stderr}"
+    );
+    assert_eq!(strict.stdout, default.stdout);
+}
+
+#[test]
 fn dissect_succeeds_in_both_modes_when_all_shards_parse() {
     let ckpt = write_hex_checkpoint("cli-dissect-all-valid");
     fs::copy(ckpt.join("tensor0000.pkl"), ckpt.join("tensor0001.pkl")).expect("copy valid shard");
