@@ -200,12 +200,13 @@ fn dissect_strict_counts_shards_with_skipped_tensor_anchors_as_failed() {
     let ckpt = tempfile::tempdir().expect("create checkpoint dir");
     let valid = decode_hex_fixture(PARSER_HEX_FIXTURE);
     let mut malformed = valid.clone();
-    let payload_len = malformed
-        .windows(2)
-        .rposition(|window| window == [b'C', 32])
-        .expect("fixture payload length");
-    malformed[payload_len + 1] = 31;
-    let partial = [valid.as_slice(), malformed.as_slice()].concat();
+    let shape = malformed
+        .windows(5)
+        .position(|window| window == b"K\x02K\x04\x86")
+        .expect("fixture shape tuple");
+    // Keep the byte string intact and make its declared tensor shape smaller.
+    malformed[shape + 3] = 3;
+    let partial = pack_two_fixture_tensors(&valid, &malformed);
     fs::write(ckpt.path().join("tensor0000.pkl"), valid).expect("write valid shard");
     fs::write(ckpt.path().join("tensor0001.pkl"), malformed).expect("write malformed shard");
     fs::write(ckpt.path().join("tensor0002.pkl"), partial).expect("write partial shard");
@@ -227,7 +228,36 @@ fn dissect_strict_counts_shards_with_skipped_tensor_anchors_as_failed() {
         }),
         "{stderr}"
     );
+    let partial_warning = stderr
+        .lines()
+        .find(|line| line.starts_with("warn: ") && line.contains("tensor0002.pkl"))
+        .expect("partial shard warning");
+    assert!(
+        partial_warning.contains("shape/payload mismatch"),
+        "{partial_warning}"
+    );
+    let (_, partial_table) = stdout
+        .split_once("tensor0002.pkl")
+        .expect("partial shard output");
+    assert!(partial_table.contains("(2, 4)"), "{partial_table}");
     assert_eq!(strict.stdout, default.stdout);
+}
+
+fn pack_two_fixture_tensors(first: &[u8], second: &[u8]) -> Vec<u8> {
+    // Each source fixture is PROTO 4, a single FRAME, one tensor, then STOP.
+    // Put the two tensor opcode sequences in a single MARK..TUPLE in one frame.
+    const FRAME_BODY: usize = 11;
+    let mut body = vec![b'('];
+    for fixture in [first, second] {
+        let tensor_ops = fixture.strip_suffix(b".").expect("fixture STOP");
+        body.extend_from_slice(&tensor_ops[FRAME_BODY..]);
+    }
+    body.extend_from_slice(b"t.");
+
+    let mut stream = b"\x80\x04\x95".to_vec();
+    stream.extend_from_slice(&(body.len() as u64).to_le_bytes());
+    stream.extend(body);
+    stream
 }
 
 #[test]
