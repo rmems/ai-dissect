@@ -325,6 +325,16 @@ fn strict_rejects_broken_constructors_unsupported_dtypes_and_incomplete_builds()
         ),
         (b"R\x94(K\x01", b"R\x94K\x01", "missing ndarray state MARK"),
         (b"b\x89C", b"Nb\x89C", "dtype state"),
+        (
+            b"(K\x03\x8c\x01<",
+            b"(K\xff\x8c\x01<",
+            "dtype state version",
+        ),
+        (
+            b"h\x03\x8c\x05dtype",
+            b"h\x04\x8c\x05dtype",
+            "dtype operand",
+        ),
         (b"t\x94b.", b"t\x94N.", "ndarray"),
         (b"t\x94b.", b"N\x94b.", "ndarray"),
     ];
@@ -350,6 +360,9 @@ fn strict_accepts_arrays_sharing_a_built_dtype() {
     for reference in [&b"h\x0f"[..], b"j\x0f\x00\x00\x00"] {
         let mut reused = second.clone();
         reused.splice(start..end + 1, reference.iter().copied());
+        // Reuse _reconstruct, ndarray, (0,), and b"b" from the first array.
+        let state = reused.windows(4).position(|w| w == b"R\x94(K").unwrap() + 2;
+        reused.splice(11..state, b"h\x02h\x05h\x06h\x07\x87R".iter().copied());
         let output = strict_fixture(&pack_two_fixture_tensors(&first, &reused));
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
@@ -378,6 +391,47 @@ fn strict_resolves_a_direct_shape_reference() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(stdout.matches("(2, 4)").count(), 2, "{stdout}");
+}
+
+#[test]
+fn strict_resolves_shape_memoized_before_the_first_array() {
+    let fixture = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let mut body = fixture[11..].to_vec();
+    // The shape prefix occupies memo slot zero and shifts the numpy name to four.
+    replace_fixture_bytes(&mut body, b"h\x03\x8c\x05dtype", b"h\x04\x8c\x05dtype");
+    replace_fixture_bytes(&mut body, b"K\x02K\x04\x86\x94", b"h\x00");
+    let output = strict_fixture(&framed_pickle(&[b"K\x02K\x04\x86\x940", &body]));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout.matches("(2, 4)").count(), 1, "{stdout}");
+}
+
+#[test]
+fn strict_ignores_unrelated_reduce_before_dtype_metadata() {
+    let fixture = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let body = &fixture[11..fixture.len() - 1];
+    // A complex reduction followed by data with the same prefix as ndarray state.
+    let before_dtype = b"cbuiltins\ncomplex\nK\x01K\x02\x86RK\x01Nh\x0c";
+    let dtype_start = body.windows(4).position(|w| w == b"\x8c\x02f4").unwrap();
+    let dtype_end = body.windows(3).position(|w| w == b"b\x89C").unwrap();
+    let output = strict_fixture(&framed_pickle(&[
+        b"(",
+        body,
+        before_dtype,
+        &body[dtype_start..=dtype_end],
+        b"\x87t.",
+    ]));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout.matches("(2, 4)").count(), 1, "{stdout}");
 }
 
 #[test]

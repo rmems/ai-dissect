@@ -17,6 +17,12 @@ use crate::parser::{
 pub(super) enum Symbol {
     Numpy,
     DtypeName,
+    Multiarray,
+    ReconstructName,
+    Reconstruct,
+    NdarrayName,
+    Ndarray,
+    ReconstructTypeCode,
     Constructor,
     Dtype(Dtype),
     LittleEndian,
@@ -30,6 +36,7 @@ pub(super) enum Dtype {
     Supported(TensorDType),
     Unsupported,
     InvalidByteOrder,
+    InvalidVersion,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -38,6 +45,7 @@ enum ShapePrefix {
     Other,
     AfterReduce,
     ArrayMark,
+    TupleMark,
     Dimensions {
         has_array_mark: bool,
     },
@@ -96,7 +104,9 @@ pub(super) struct Metadata {
     memo: HashMap<usize, Symbol>,
     memoized_shapes: HashMap<usize, Rc<[i32]>>,
     recent: [Symbol; 2],
+    reconstruction: Reconstruction,
     dimensions: Vec<Option<i32>>,
+    tuple_value: Option<Rc<[i32]>>,
     prefix: ShapePrefix,
     pub array: Option<ArrayShape>,
 }
@@ -110,12 +120,7 @@ impl Metadata {
             _ => return None,
         };
         self.memo.insert(slot, self.recent[1]);
-        if let Some(array) = self
-            .array
-            .as_ref()
-            .filter(|array| array.field == Field::Shape)
-            && let Some(dims) = &array.dims
-        {
+        if let Some(dims) = &self.tuple_value {
             self.memoized_shapes.insert(slot, Rc::clone(dims));
         } else {
             self.memoized_shapes.remove(&slot);
@@ -131,29 +136,37 @@ impl Metadata {
         }
     }
 
-    pub fn observe(&mut self, op: Instruction<'_>, symbol: Symbol) {
+    /// Return true when an ndarray dtype field was abandoned without a match.
+    pub fn observe(&mut self, op: Instruction<'_>, symbol: Symbol) -> bool {
         self.recent = [self.recent[1], symbol];
-        self.advance_array(op, symbol);
-        self.observe_shape(op);
+        self.tuple_value = self.tuple_value(op);
+        let abandoned = self.advance_array(op, symbol);
+        let reconstructed = self
+            .reconstruction
+            .advance(op, symbol, self.tuple_value.as_deref());
+        self.observe_shape(op, reconstructed);
+        abandoned
     }
 
-    fn advance_array(&mut self, op: Instruction<'_>, symbol: Symbol) {
+    fn advance_array(&mut self, op: Instruction<'_>, symbol: Symbol) -> bool {
         let Some(mut array) = self.array.take() else {
-            return;
+            return false;
         };
-        let shape = if array.field == Field::ReplacedShape {
-            memo_slot(op)
-                .and_then(|slot| self.memoized_shapes.get(&slot))
-                .cloned()
-        } else {
-            None
-        };
-        if array.advance(op.code, symbol, shape) {
+        if array.advance(op.code, symbol, self.tuple_value.clone()) {
             self.array = Some(array);
+            return false;
         }
+        // NONE may be the first invalid dimension, rather than the entire shape.
+        if array.field == Field::Shape && self.dimensions == [Some(1), None] {
+            return !matches!(
+                op.code,
+                OP_BININT | OP_BININT1 | OP_BININT2 | OP_TUPLE1..=OP_TUPLE3
+            );
+        }
+        true
     }
 
-    fn observe_shape(&mut self, op: Instruction<'_>) {
+    fn observe_shape(&mut self, op: Instruction<'_>, reconstructed: bool) {
         if let Some(shape) = self
             .decode_shape(op.code)
             .or_else(|| self.referenced_shape(op))
@@ -168,19 +181,20 @@ impl Metadata {
             self.dimensions.push(None);
             return;
         }
-        self.prefix = self.next_prefix(op.code);
+        self.prefix = self.next_prefix(op.code, reconstructed);
         self.dimensions.clear();
     }
 
-    fn next_prefix(&self, code: u8) -> ShapePrefix {
+    fn next_prefix(&self, code: u8, reconstructed: bool) -> ShapePrefix {
         match (code, self.prefix, self.dimensions.as_slice()) {
-            (b'R', _, _) => ShapePrefix::AfterReduce,
+            (b'R', _, _) if reconstructed => ShapePrefix::AfterReduce,
             (OP_MARK, ShapePrefix::AfterReduce, []) => ShapePrefix::ArrayMark,
             (OP_MARK, ShapePrefix::AfterReduce | ShapePrefix::ArrayMark, [Some(1)]) => {
                 ShapePrefix::Dimensions {
                     has_array_mark: matches!(self.prefix, ShapePrefix::ArrayMark),
                 }
             }
+            (OP_MARK, _, _) => ShapePrefix::TupleMark,
             _ => ShapePrefix::Other,
         }
     }
@@ -188,17 +202,38 @@ impl Metadata {
     pub fn symbol(&self, op: Instruction<'_>) -> Symbol {
         match op.code {
             0x8c | b'X' | 0x8d => string_symbol(op.data),
-            OP_STACK_GLOBAL if self.recent == [Symbol::Numpy, Symbol::DtypeName] => {
-                Symbol::Constructor
-            }
+            OP_STACK_GLOBAL => global_symbol(self.recent),
             OP_BINGET => self.lookup(op.data[0] as usize),
             OP_LONG_BINGET => self.lookup(u32::from_le_bytes(op.data.try_into().unwrap()) as usize),
+            b'C' | b'B' | 0x8e if op.data == b"b" => Symbol::ReconstructTypeCode,
             _ => Symbol::Other,
         }
     }
 
     fn lookup(&self, slot: usize) -> Symbol {
         self.memo.get(&slot).copied().unwrap_or_default()
+    }
+
+    fn tuple_value(&self, op: Instruction<'_>) -> Option<Rc<[i32]>> {
+        match op.code {
+            OP_EMPTY_TUPLE => Some(Rc::from([])),
+            OP_TUPLE1..=OP_TUPLE3 => {
+                let rank = usize::from(op.code - OP_TUPLE1 + 1);
+                let start = self.dimensions.len().checked_sub(rank)?;
+                collect_dims(&self.dimensions[start..])
+            }
+            OP_TUPLE
+                if matches!(
+                    self.prefix,
+                    ShapePrefix::TupleMark | ShapePrefix::Dimensions { .. }
+                ) =>
+            {
+                collect_dims(&self.dimensions)
+            }
+            _ => memo_slot(op)
+                .and_then(|slot| self.memoized_shapes.get(&slot))
+                .cloned(),
+        }
     }
 
     fn decode_shape(&self, code: u8) -> Option<ArrayShape> {
@@ -247,6 +282,54 @@ impl Metadata {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+enum Reconstruction {
+    #[default]
+    Other,
+    Callable,
+    Module,
+    ClassName,
+    Class,
+    Zero,
+    Shape,
+    TypeCode,
+    Arguments,
+}
+
+impl Reconstruction {
+    fn advance(&mut self, op: Instruction<'_>, symbol: Symbol, tuple: Option<&[i32]>) -> bool {
+        let is_ndarray = matches!((*self, op.code), (Self::Arguments, b'R'));
+        *self = match (*self, symbol) {
+            (_, Symbol::Reconstruct) => Self::Callable,
+            (Self::Callable, Symbol::Numpy) => Self::Module,
+            (Self::Module, Symbol::NdarrayName) => Self::ClassName,
+            (Self::Callable | Self::ClassName, Symbol::Ndarray) => Self::Class,
+            (Self::Shape, Symbol::ReconstructTypeCode) => Self::TypeCode,
+            _ => self.advance_opcode(op, tuple),
+        };
+        is_ndarray
+    }
+
+    fn advance_opcode(self, op: Instruction<'_>, tuple: Option<&[i32]>) -> Self {
+        match (self, op.code, tuple) {
+            (Self::Class, OP_BININT1, _) if op.data == [0] => Self::Zero,
+            (Self::Zero, OP_TUPLE1, _) => Self::Shape,
+            (Self::Class, OP_BINGET | OP_LONG_BINGET, Some([0])) => Self::Shape,
+            (Self::TypeCode, OP_TUPLE3, _) => Self::Arguments,
+            _ => Self::Other,
+        }
+    }
+}
+
+fn global_symbol(names: [Symbol; 2]) -> Symbol {
+    match names {
+        [Symbol::Numpy, Symbol::DtypeName] => Symbol::Constructor,
+        [Symbol::Numpy, Symbol::NdarrayName] => Symbol::Ndarray,
+        [Symbol::Multiarray, Symbol::ReconstructName] => Symbol::Reconstruct,
+        _ => Symbol::Other,
+    }
+}
+
 fn memo_slot(op: Instruction<'_>) -> Option<usize> {
     match op.code {
         OP_BINGET => Some(op.data[0] as usize),
@@ -278,13 +361,16 @@ fn string_symbol(data: &[u8]) -> Symbol {
     match data {
         b"numpy" => Symbol::Numpy,
         b"dtype" => Symbol::DtypeName,
+        b"ndarray" => Symbol::NdarrayName,
+        b"numpy.core.multiarray" | b"numpy._core.multiarray" => Symbol::Multiarray,
+        b"_reconstruct" => Symbol::ReconstructName,
         b"<" => Symbol::LittleEndian,
         b"|" => Symbol::ByteOrderIndependent,
         _ => Symbol::Other,
     }
 }
 
-fn integer(op: Instruction<'_>) -> Option<i32> {
+pub(super) fn integer(op: Instruction<'_>) -> Option<i32> {
     match op.code {
         OP_BININT1 => Some(i32::from(op.data[0])),
         OP_BININT2 => Some(i32::from(u16::from_le_bytes(op.data.try_into().unwrap()))),

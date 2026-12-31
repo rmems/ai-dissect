@@ -8,7 +8,7 @@ mod opcodes;
 
 use anyhow::{Result, bail, ensure};
 
-use self::metadata::{ArrayShape, Dtype, Field, Metadata, Symbol};
+use self::metadata::{ArrayShape, Dtype, Field, Metadata, Symbol, integer};
 use self::opcodes::Instruction;
 use super::{
     AnchorSource, DtypeAnchor, DtypeAnchorScan, OP_BINBYTES, OP_BINBYTES8, OP_BININT, OP_BININT1,
@@ -46,7 +46,9 @@ impl Scanner {
         }
         let symbol = self.metadata.symbol(op);
         let built_dtype = self.step(op, symbol, scan);
-        self.metadata.observe(op, symbol);
+        if self.metadata.observe(op, symbol) {
+            skip(scan, op.pos, "invalid ndarray dtype operand");
+        }
         if let Some(dtype) = built_dtype {
             self.metadata.record_dtype(dtype.dtype, &dtype.memo_slots);
             self.start_tensor(dtype.pos, dtype.dtype, dtype.array, scan);
@@ -80,7 +82,7 @@ impl Scanner {
         mut dtype: PendingDtype,
         scan: &mut DtypeAnchorScan,
     ) -> Option<PendingDtype> {
-        match dtype.advance(op.code, symbol) {
+        match dtype.advance(op, symbol) {
             Ok(false) => self.dtype = Some(dtype),
             Ok(true) => return Some(dtype),
             Err(error) if dtype.array.is_some() => skip(scan, dtype.pos, &error.to_string()),
@@ -97,6 +99,7 @@ impl Scanner {
             return;
         }
         if field == Some(Field::DamagedConstructor) && is_dtype_name(op.code) {
+            self.metadata.array = None;
             skip(scan, op.pos, "invalid dtype constructor");
         } else if self.metadata.has_constructor() {
             self.read_dtype_argument(op, scan);
@@ -176,17 +179,20 @@ impl PendingDtype {
         }
     }
 
-    fn advance(&mut self, code: u8, symbol: Symbol) -> Result<bool> {
+    fn advance(&mut self, op: Instruction<'_>, symbol: Symbol) -> Result<bool> {
         let Some(&expected) = POSTAMBLE.get(self.index) else {
             let index = self.index - POSTAMBLE.len();
-            let complete = dtype_tuple_complete(index, code)?;
+            let complete = dtype_tuple_complete(index, op.code)?;
+            if index == 1 && integer(op) != Some(3) {
+                self.dtype = Dtype::InvalidVersion;
+            }
             if index == 2 {
                 self.dtype = validate_byte_order(self.dtype, symbol);
             }
             self.index += 1;
             return Ok(complete);
         };
-        ensure!(code == expected, "malformed dtype postamble");
+        ensure!(op.code == expected, "malformed dtype postamble");
         self.index += 1;
         Ok(false)
     }
@@ -222,6 +228,7 @@ impl PendingTensor {
             Dtype::Supported(dtype) => dtype,
             Dtype::Unsupported => bail!("unsupported dtype in ndarray state"),
             Dtype::InvalidByteOrder => bail!("invalid or unsupported dtype byte order"),
+            Dtype::InvalidVersion => bail!("unsupported dtype state version"),
         };
         Ok(Self {
             tag_pos,
