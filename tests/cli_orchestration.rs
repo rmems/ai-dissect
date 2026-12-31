@@ -313,14 +313,20 @@ fn strict_rejects_broken_constructors_unsupported_dtypes_and_incomplete_builds()
             b"N",
             "unrecognized ndarray shape operand",
         ),
+        (b"K\x02K\x04\x86", b"h\xff", "unbound pickle memo slot 255"),
         (
             b"K\x02K\x04\x86",
-            b"h\xff",
+            b"NK\x04\x86",
             "unrecognized ndarray shape operand",
         ),
         (
             b"K\x02K\x04\x86",
-            b"NK\x04\x86",
+            b"\x8c\x01xK\x04\x86",
+            "unrecognized ndarray shape operand",
+        ),
+        (
+            b"K\x02K\x04\x86",
+            b"K\x02\x8a\x05\x00\x00\x00\x80\x00\x86",
             "unrecognized ndarray shape operand",
         ),
         (b"R\x94(K\x01", b"R\x94K\x01", "missing pickle MARK"),
@@ -449,6 +455,89 @@ fn strict_requires_value_at_stop_after_pop() {
 }
 
 #[test]
+fn strict_rejects_unbound_memo_reads_and_retains_completed_rows() {
+    let fixture = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let tensor = &fixture[11..fixture.len() - 1];
+    for read in [&b"h\xff."[..], b"j\xff\x00\x00\x00.", b"g255\n."] {
+        for prefix in [&b""[..], tensor] {
+            let output = strict_fixture(&framed_pickle(&[prefix, read]));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{read:?}");
+            assert!(stderr.contains("unbound pickle memo slot 255"), "{stderr}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(stdout.contains("(2, 4)"), !prefix.is_empty(), "{stdout}");
+        }
+    }
+}
+
+#[test]
+fn strict_accepts_bound_memo_aliases_and_rejects_impossible_memo_writes() {
+    for valid in [
+        &b"N\x940h\x00q\x010h\x01."[..],
+        b"Nq\x070j\x07\x00\x00\x00.",
+        b"Nr\x00\x01\x00\x000j\x00\x01\x00\x00.",
+        b"Np255\n0g255\n.",
+    ] {
+        // POP discards the stack value while leaving its memo entry.
+        let output = strict_fixture(&framed_pickle(&[valid]));
+        assert!(
+            output.status.success(),
+            "{valid:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    for invalid in [
+        &b"\x94h\x00."[..],
+        b"q\x00h\x00.",
+        b"p0\ng0\n.",
+        b"N1h\x00.",
+    ] {
+        let output = strict_fixture(&framed_pickle(&[invalid]));
+        assert!(!output.status.success(), "{invalid:?}");
+    }
+}
+
+#[test]
+fn strict_checks_dictionary_pairs_above_the_mark() {
+    for valid in [&b"(K\x01Nd."[..], b"}(K\x01Nu."] {
+        let output = strict_fixture(&framed_pickle(&[valid]));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    for invalid in [&b"(K\x01d."[..], b"}(K\x01u."] {
+        let output = strict_fixture(&framed_pickle(&[invalid]));
+        assert!(!output.status.success(), "{invalid:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("odd number of pickle dictionary items")
+        );
+    }
+}
+
+#[test]
+fn strict_preserves_a_rebound_dtype_memo_slot() {
+    let fixture = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let mut first = fixture.clone();
+    let mut second = fixture;
+    // Slot 15 initially holds the dtype after REDUCE. Replace it with "<"
+    // before BUILD, and have the second dtype use it as its byte order.
+    replace_fixture_bytes(&mut first, b"\x8c\x01<\x94", b"\x8c\x01<\x94q\x0f");
+    replace_fixture_bytes(&mut second, b"\x8c\x01<", b"g15\n");
+    let output = strict_fixture(&pack_two_fixture_tensors(&first, &second));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout.matches("(2, 4)").count(), 2, "{stdout}");
+}
+
+#[test]
 fn strict_matches_equivalent_numpy_reconstruction_operands() {
     let fixture = decode_hex_fixture(PARSER_HEX_FIXTURE);
     let changes: &[(&[u8], &[u8])] = &[
@@ -534,20 +623,21 @@ fn strict_ignores_unrelated_reduce_before_dtype_metadata() {
 #[test]
 fn strict_rejects_invalid_dtype_byte_orders() {
     let valid = decode_hex_fixture(PARSER_HEX_FIXTURE);
-    for order in [
-        &b"\x8c\x01>"[..],
-        b"\x8c\x01|",
-        b"\x8c\x01?",
-        b"h\xff",
-        b"h\x03",
-        b"j\xff\x00\x00\x00",
-    ] {
+    let cases: &[(&[u8], &str)] = &[
+        (b"\x8c\x01>", "dtype byte order"),
+        (b"\x8c\x01|", "dtype byte order"),
+        (b"\x8c\x01?", "dtype byte order"),
+        (b"h\x03", "dtype byte order"),
+        (b"h\xff", "unbound pickle memo slot 255"),
+        (b"j\xff\x00\x00\x00", "unbound pickle memo slot 255"),
+    ];
+    for &(order, reason) in cases {
         let mut body = valid[11..].to_vec();
         replace_fixture_bytes(&mut body, b"\x8c\x01<", order);
         let output = strict_fixture(&framed_pickle(&[&body]));
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "accepted {order:?}");
-        assert!(stderr.contains("dtype byte order"), "{stderr}");
+        assert!(stderr.contains(reason), "{stderr}");
         assert!(!String::from_utf8_lossy(&output.stdout).contains("(2, 4)"));
     }
 }
@@ -719,6 +809,22 @@ fn strict_decodes_mark_valued_dimensions_at_opcode_boundaries() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("(1, 1, 1, 40)"));
+}
+
+#[test]
+fn strict_decodes_small_dimensions_from_long_operands() {
+    let valid = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    for dim in [&b"\x8a\x01\x04"[..], b"\x8b\x01\x00\x00\x00\x04"] {
+        let mut body = valid[11..].to_vec();
+        replace_fixture_bytes(&mut body, b"K\x04\x86", &[dim, b"\x86"].concat());
+        let output = strict_fixture(&framed_pickle(&[&body]));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("(2, 4)"));
+    }
 }
 
 #[test]

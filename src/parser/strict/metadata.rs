@@ -7,10 +7,10 @@ use std::rc::Rc;
 
 use anyhow::{Result, ensure};
 
-use super::opcodes::Instruction;
+use super::opcodes::{Instruction, MemoOp};
 use crate::parser::{
     OP_BINGET, OP_BININT, OP_BININT1, OP_BININT2, OP_EMPTY_TUPLE, OP_LONG_BINGET, OP_MARK,
-    OP_MEMOIZE, OP_STACK_GLOBAL, OP_TUPLE, OP_TUPLE1, OP_TUPLE3, TensorDType,
+    OP_STACK_GLOBAL, OP_TUPLE, OP_TUPLE1, OP_TUPLE3, TensorDType,
 };
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -83,20 +83,29 @@ impl ArrayShape {
     }
 
     fn advance(&mut self, code: u8, symbol: Symbol, shape: Option<Rc<[i32]>>) -> bool {
+        if matches!(self.field, Field::Shape | Field::ReplacedShape) {
+            return self.advance_shape(code, symbol, shape);
+        }
         self.field = match (self.field, code, symbol) {
-            (Field::Shape, _, Symbol::Numpy) => Field::Module,
             (Field::Module, _, Symbol::DtypeName) => Field::Name,
             (Field::Name, b'0', _) => Field::PoppedName,
             (Field::PoppedName, b'0', _) => Field::PoppedModule,
             (Field::Name, _, Symbol::Other) => Field::DamagedConstructor,
-            (Field::Shape | Field::Name | Field::PoppedModule, _, Symbol::Constructor) => {
-                Field::Constructor
-            }
+            (Field::Name | Field::PoppedModule, _, Symbol::Constructor) => Field::Constructor,
+            _ => return false,
+        };
+        true
+    }
+
+    fn advance_shape(&mut self, code: u8, symbol: Symbol, shape: Option<Rc<[i32]>>) -> bool {
+        self.field = match (self.field, code, symbol) {
+            (Field::Shape, _, Symbol::Numpy) => Field::Module,
+            (Field::Shape, _, Symbol::Constructor) => Field::Constructor,
             (Field::Shape, b'0', _) => {
                 self.dims = None;
                 Field::ReplacedShape
             }
-            (Field::ReplacedShape, OP_BINGET | OP_LONG_BINGET, _) => {
+            (Field::ReplacedShape, b'g' | OP_BINGET | OP_LONG_BINGET, _) => {
                 self.dims = shape;
                 Field::Shape
             }
@@ -119,12 +128,11 @@ pub(super) struct Metadata {
 }
 
 impl Metadata {
-    pub fn store(&mut self, op: Instruction<'_>) -> Option<usize> {
-        let slot = match op.code {
-            OP_MEMOIZE => self.memo.len(),
-            b'q' => op.data[0] as usize,
-            b'r' => u32::from_le_bytes(op.data.try_into().unwrap()) as usize,
-            _ => return None,
+    pub fn store(&mut self, access: Option<MemoOp>) -> Option<usize> {
+        let slot = match access? {
+            MemoOp::Memorize => self.memo.len(),
+            MemoOp::Write(slot) => slot,
+            MemoOp::Read(_) => return None,
         };
         self.memo.insert(slot, self.recent[1]);
         if let Some(dims) = &self.tuple_value {
@@ -143,10 +151,15 @@ impl Metadata {
         }
     }
 
-    pub fn observe(&mut self, op: Instruction<'_>, symbol: Symbol) -> Option<&'static str> {
+    pub fn observe(
+        &mut self,
+        op: Instruction<'_>,
+        symbol: Symbol,
+        slot: Option<usize>,
+    ) -> Option<&'static str> {
         let error = self.state_version_error(op);
         self.recent = [self.recent[1], symbol];
-        self.tuple_value = self.tuple_value(op);
+        self.tuple_value = self.tuple_value(op.code, slot);
         let abandoned = self.advance_array(op, symbol);
         let reconstructed = self
             .reconstruction
@@ -154,7 +167,7 @@ impl Metadata {
         if matches!(self.reconstruction.stage, ReconstructStage::Arguments) {
             self.recent[1] = Symbol::ReconstructArgs;
         }
-        self.observe_shape(op, reconstructed);
+        self.observe_shape(op, reconstructed, slot);
         error.or(abandoned.then_some("invalid ndarray dtype operand"))
     }
 
@@ -180,18 +193,15 @@ impl Metadata {
         }
         // NONE may be the first invalid dimension, rather than the entire shape.
         if array.field == Field::Shape && self.dimensions == [Some(1), None] {
-            return !matches!(
-                op.code,
-                OP_BININT | OP_BININT1 | OP_BININT2 | OP_TUPLE1..=OP_TUPLE3
-            );
+            return !is_shape_literal(op.code) && !matches!(op.code, OP_TUPLE1..=OP_TUPLE3);
         }
         true
     }
 
-    fn observe_shape(&mut self, op: Instruction<'_>, reconstructed: bool) {
+    fn observe_shape(&mut self, op: Instruction<'_>, reconstructed: bool, slot: Option<usize>) {
         if let Some(shape) = self
             .decode_shape(op.code)
-            .or_else(|| self.referenced_shape(op))
+            .or_else(|| self.referenced_shape(op, slot))
         {
             self.array = Some(shape);
         }
@@ -199,7 +209,10 @@ impl Metadata {
             self.dimensions.push(Some(value));
             return;
         }
-        if op.code == b'N' && !self.dimensions.is_empty() {
+        if (is_noninteger_literal(op.code) || matches!(op.code, 0x8a | 0x8b))
+            && (matches!(self.prefix, ShapePrefix::Dimensions { .. })
+                || !self.dimensions.is_empty())
+        {
             self.dimensions.push(None);
             return;
         }
@@ -221,27 +234,26 @@ impl Metadata {
         }
     }
 
-    pub fn symbol(&self, op: Instruction<'_>) -> Symbol {
-        match op.code {
+    pub fn symbol(&self, op: Instruction<'_>, slot: Option<usize>) -> Result<Symbol> {
+        if let Some(slot) = slot {
+            return self.memo.get(&slot).copied().ok_or_else(|| {
+                anyhow::anyhow!("unbound pickle memo slot {slot} at {:#x}", op.pos)
+            });
+        }
+        Ok(match op.code {
             0x8c | b'X' | 0x8d => string_symbol(op.data),
             OP_STACK_GLOBAL => global_symbol(self.recent),
             b'c' => direct_global_symbol(op.data),
-            OP_BINGET => self.lookup(op.data[0] as usize),
-            OP_LONG_BINGET => self.lookup(u32::from_le_bytes(op.data.try_into().unwrap()) as usize),
             b'C' | b'B' | 0x8e if op.data == b"b" => Symbol::ReconstructTypeCode,
             _ => Symbol::Other,
-        }
+        })
     }
 
-    fn lookup(&self, slot: usize) -> Symbol {
-        self.memo.get(&slot).copied().unwrap_or_default()
-    }
-
-    fn tuple_value(&self, op: Instruction<'_>) -> Option<Rc<[i32]>> {
-        match op.code {
+    fn tuple_value(&self, code: u8, slot: Option<usize>) -> Option<Rc<[i32]>> {
+        match code {
             OP_EMPTY_TUPLE => Some(Rc::from([])),
             OP_TUPLE1..=OP_TUPLE3 => {
-                let rank = usize::from(op.code - OP_TUPLE1 + 1);
+                let rank = usize::from(code - OP_TUPLE1 + 1);
                 let start = self.dimensions.len().checked_sub(rank)?;
                 collect_dims(&self.dimensions[start..])
             }
@@ -253,7 +265,7 @@ impl Metadata {
             {
                 collect_dims(&self.dimensions)
             }
-            _ => memo_slot(op)
+            _ => slot
                 .and_then(|slot| self.memoized_shapes.get(&slot))
                 .cloned(),
         }
@@ -280,24 +292,23 @@ impl Metadata {
         })
     }
 
-    fn referenced_shape(&self, op: Instruction<'_>) -> Option<ArrayShape> {
-        match (self.prefix, self.dimensions.as_slice(), op.code) {
-            (
-                ShapePrefix::AfterReduce | ShapePrefix::ArrayMark,
-                [Some(1)],
-                b'N' | OP_BINGET | OP_LONG_BINGET,
-            ) => {
-                // A shape field is present even if its operand cannot be decoded.
-                Some(ArrayShape {
-                    dims: memo_slot(op)
-                        .and_then(|slot| self.memoized_shapes.get(&slot))
-                        .cloned(),
-                    field: Field::Shape,
-                    has_mark: matches!(self.prefix, ShapePrefix::ArrayMark),
-                })
-            }
-            _ => None,
+    fn referenced_shape(&self, op: Instruction<'_>, slot: Option<usize>) -> Option<ArrayShape> {
+        if !matches!(
+            self.prefix,
+            ShapePrefix::AfterReduce | ShapePrefix::ArrayMark
+        ) || self.dimensions != [Some(1)]
+            || (slot.is_none() && !is_noninteger_literal(op.code))
+        {
+            return None;
         }
+        // A shape field is present even if its operand cannot be decoded.
+        Some(ArrayShape {
+            dims: slot
+                .and_then(|slot| self.memoized_shapes.get(&slot))
+                .cloned(),
+            field: Field::Shape,
+            has_mark: matches!(self.prefix, ShapePrefix::ArrayMark),
+        })
     }
 
     pub fn has_constructor(&self) -> bool {
@@ -347,20 +358,31 @@ impl Reconstruction {
 
     fn advance_opcode(&mut self, op: Instruction<'_>, tuple: Option<&[i32]>) -> ReconstructStage {
         use ReconstructStage::*;
-        match (self.stage, op.code, tuple) {
-            (ClassName, b'0', _) => PoppedName,
-            (PoppedName, b'0', _) => Callable,
-            (Callable, OP_MARK, _) if !self.marked => {
+        match (self.stage, op.code) {
+            (ClassName, b'0') => PoppedName,
+            (PoppedName, b'0') => Callable,
+            (Callable, OP_MARK) if !self.marked => {
                 self.marked = true;
                 Callable
             }
-            (Class, _, _) if integer(op) == Some(0) => Zero,
-            (Zero, OP_TUPLE1, _) => Shape,
-            (Class, OP_BINGET | OP_LONG_BINGET, Some([0])) => Shape,
-            (TypeCode, OP_TUPLE3, _) if !self.marked => Arguments,
-            (TypeCode, OP_TUPLE, _) if self.marked => Arguments,
+            (Class | Zero, _) => self.advance_placeholder(op, tuple),
+            (TypeCode, _) if op.code == self.tuple_close() => Arguments,
             _ => Other,
         }
+    }
+
+    fn advance_placeholder(&self, op: Instruction<'_>, tuple: Option<&[i32]>) -> ReconstructStage {
+        use ReconstructStage::*;
+        match (self.stage, op.code, tuple) {
+            (Class, _, _) if integer(op) == Some(0) => Zero,
+            (Zero, OP_TUPLE1, _) => Shape,
+            (Class, b'g' | OP_BINGET | OP_LONG_BINGET, Some([0])) => Shape,
+            _ => Other,
+        }
+    }
+
+    fn tuple_close(&self) -> u8 {
+        if self.marked { OP_TUPLE } else { OP_TUPLE3 }
     }
 }
 
@@ -380,14 +402,6 @@ fn global_symbol(names: [Symbol; 2]) -> Symbol {
         [Symbol::Numpy, Symbol::NdarrayName] => Symbol::Ndarray,
         [Symbol::Multiarray, Symbol::ReconstructName] => Symbol::Reconstruct,
         _ => Symbol::Other,
-    }
-}
-
-fn memo_slot(op: Instruction<'_>) -> Option<usize> {
-    match op.code {
-        OP_BINGET => Some(op.data[0] as usize),
-        OP_LONG_BINGET => Some(u32::from_le_bytes(op.data.try_into().unwrap()) as usize),
-        _ => None,
     }
 }
 
@@ -423,11 +437,36 @@ fn string_symbol(data: &[u8]) -> Symbol {
     }
 }
 
+fn is_shape_literal(code: u8) -> bool {
+    matches!(
+        code,
+        OP_BININT | OP_BININT1 | OP_BININT2 | b'N' | b'C' | b'B' | b'X' | b'G' | 0x88..=0x8e
+    )
+}
+
+fn is_noninteger_literal(code: u8) -> bool {
+    matches!(code, b'N' | b'C' | b'B' | b'X' | b'G' | 0x88..=0x89 | 0x8c..=0x8e)
+}
+
 pub(super) fn integer(op: Instruction<'_>) -> Option<i32> {
     match op.code {
         OP_BININT1 => Some(i32::from(op.data[0])),
         OP_BININT2 => Some(i32::from(u16::from_le_bytes(op.data.try_into().unwrap()))),
         OP_BININT => Some(i32::from_le_bytes(op.data.try_into().unwrap())),
+        0x8a | 0x8b => long_dimension(op.data),
         _ => None,
     }
+}
+
+fn long_dimension(data: &[u8]) -> Option<i32> {
+    let negative = data.last().is_some_and(|byte| byte & 0x80 != 0);
+    let extension = if negative { 0xff } else { 0 };
+    let len = data.len().min(4);
+    let mut bytes = [extension; 4];
+    bytes[..len].copy_from_slice(&data[..len]);
+    let value = i32::from_le_bytes(bytes);
+    if (value < 0) != negative || data[len..].iter().any(|&byte| byte != extension) {
+        return None;
+    }
+    Some(value)
 }

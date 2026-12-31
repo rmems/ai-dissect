@@ -9,7 +9,7 @@ mod opcodes;
 use anyhow::{Result, bail, ensure};
 
 use self::metadata::{ArrayShape, Dtype, Field, Metadata, Symbol, integer};
-use self::opcodes::Instruction;
+use self::opcodes::{Instruction, MemoOp};
 use super::{
     AnchorSource, DtypeAnchor, DtypeAnchorScan, OP_BINBYTES, OP_BINBYTES8, OP_BININT, OP_BININT1,
     OP_BININT2, OP_MARK, OP_NEWFALSE, OP_NEWTRUE, OP_SHORT_BINBYTES, OP_SHORT_BINUNICODE, OP_TUPLE,
@@ -37,22 +37,28 @@ struct Scanner {
 }
 
 impl Scanner {
-    fn visit(&mut self, op: Instruction<'_>, scan: &mut DtypeAnchorScan) {
-        if let Some(slot) = self.metadata.store(op) {
+    fn visit(&mut self, op: Instruction<'_>, scan: &mut DtypeAnchorScan) -> Result<()> {
+        let access = opcodes::memo_op(op)?;
+        if let Some(slot) = self.metadata.store(access) {
             if let Some(dtype) = &mut self.dtype {
                 dtype.memoize(slot);
             }
-            return;
+            return Ok(());
         }
-        let symbol = self.metadata.symbol(op);
+        let slot = match access {
+            Some(MemoOp::Read(slot)) => Some(slot),
+            _ => None,
+        };
+        let symbol = self.metadata.symbol(op, slot)?;
         let built_dtype = self.step(op, symbol, scan);
-        if let Some(error) = self.metadata.observe(op, symbol) {
+        if let Some(error) = self.metadata.observe(op, symbol, slot) {
             skip(scan, op.pos, error);
         }
         if let Some(dtype) = built_dtype {
             self.metadata.record_dtype(dtype.dtype, &dtype.memo_slots);
             self.start_tensor(dtype.pos, dtype.dtype, dtype.array, scan);
         }
+        Ok(())
     }
 
     fn step(
@@ -173,6 +179,7 @@ impl PendingDtype {
     }
 
     fn memoize(&mut self, slot: usize) {
+        self.memo_slots.retain(|&previous| previous != slot);
         // MEMOIZE immediately after REDUCE stores the object before BUILD.
         if self.index == POSTAMBLE.len() {
             self.memo_slots.push(slot);

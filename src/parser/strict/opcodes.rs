@@ -16,7 +16,10 @@ pub(super) struct Instruction<'a> {
     pub end: usize,
 }
 
-pub(super) fn walk(bytes: &[u8], mut visit: impl FnMut(Instruction<'_>)) -> Result<()> {
+pub(super) fn walk(
+    bytes: &[u8],
+    mut visit: impl FnMut(Instruction<'_>) -> Result<()>,
+) -> Result<()> {
     let mut cursor = 2; // PROTO and version checked by the caller.
     let mut frame_end = None;
     let mut stack = StackDepth::default();
@@ -42,10 +45,38 @@ pub(super) fn walk(bytes: &[u8], mut visit: impl FnMut(Instruction<'_>)) -> Resu
         stack
             .advance(code)
             .with_context(|| format!("pickle stack at {cursor:#x}"))?;
-        visit(op);
+        visit(op)?;
         cursor = op.end;
     }
     bail!("truncated pickle stream: missing STOP")
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum MemoOp {
+    Read(usize),
+    Write(usize),
+    Memorize,
+}
+
+pub(super) fn memo_op(op: Instruction<'_>) -> Result<Option<MemoOp>> {
+    let access = match op.code {
+        b'h' | b'g' | b'j' => MemoOp::Read(memo_index(op)?),
+        b'q' | b'p' | b'r' => MemoOp::Write(memo_index(op)?),
+        0x94 => MemoOp::Memorize,
+        _ => return Ok(None),
+    };
+    Ok(Some(access))
+}
+
+fn memo_index(op: Instruction<'_>) -> Result<usize> {
+    match op.code {
+        b'h' | b'q' => Ok(op.data[0] as usize),
+        b'j' | b'r' => Ok(u32::from_le_bytes(op.data.try_into().unwrap()) as usize),
+        _ => std::str::from_utf8(&op.data[..op.data.len() - 1])?
+            .trim()
+            .parse()
+            .context("invalid textual pickle memo index"),
+    }
 }
 
 fn check_stop(end: usize, len: usize, frame_end: Option<usize>, has_result: bool) -> Result<()> {
@@ -84,7 +115,14 @@ impl StackDepth {
     }
 
     fn finish_mark(&mut self, code: u8) -> Result<()> {
-        self.values = self.marks.pop().context("missing pickle MARK")?;
+        let floor = self.marks.pop().context("missing pickle MARK")?;
+        if matches!(code, b'd' | b'u') {
+            ensure!(
+                (self.values - floor).is_multiple_of(2),
+                "odd number of pickle dictionary items"
+            );
+        }
+        self.values = floor;
         match code {
             b'1' => {}
             b'e' | b'u' | 0x90 => ensure!(self.has_result(), "missing pickle container"),
