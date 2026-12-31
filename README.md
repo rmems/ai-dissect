@@ -1,6 +1,7 @@
 # xai-dissect
 
 [![License: Apache 2.0 OR MIT](https://img.shields.io/badge/license-Apache%202.0%20OR%20MIT-blue.svg)](#license)
+[![CodeFactor grade](https://www.codefactor.io/repository/github/rmems/ai-dissect/badge)](https://www.codefactor.io/repository/github/rmems/ai-dissect)
 
 Static structural analysis of Grok-family open-weight checkpoints.
 
