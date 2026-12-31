@@ -28,11 +28,7 @@ pub(super) fn walk(
             frame_end = None;
         }
         if code == FRAME {
-            ensure!(
-                frame_end.is_none(),
-                "unexpected pickle FRAME at {cursor:#x}"
-            );
-            let (body, end) = bounds(bytes, cursor, 8)?;
+            let (body, end) = frame_bounds(bytes, cursor, frame_end)?;
             // A truncated final frame can still contain complete tensor rows.
             frame_end = Some(end);
             cursor = body;
@@ -51,6 +47,14 @@ pub(super) fn walk(
     bail!("truncated pickle stream: missing STOP")
 }
 
+fn frame_bounds(bytes: &[u8], cursor: usize, frame_end: Option<usize>) -> Result<(usize, usize)> {
+    ensure!(
+        frame_end.is_none(),
+        "unexpected pickle FRAME at {cursor:#x}"
+    );
+    bounds(bytes, cursor, 8)
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum MemoOp {
     Read(usize),
@@ -61,7 +65,7 @@ pub(super) enum MemoOp {
 pub(super) fn memo_op(op: Instruction<'_>) -> Result<Option<MemoOp>> {
     let access = match op.code {
         b'h' | b'g' | b'j' => MemoOp::Read(memo_index(op)?),
-        b'q' | b'p' | b'r' => MemoOp::Write(memo_index(op)?),
+        b'p'..=b'r' => MemoOp::Write(memo_index(op)?),
         0x94 => MemoOp::Memorize,
         _ => return Ok(None),
     };
@@ -116,12 +120,7 @@ impl StackDepth {
 
     fn finish_mark(&mut self, code: u8) -> Result<()> {
         let floor = self.marks.pop().context("missing pickle MARK")?;
-        if matches!(code, b'd' | b'u') {
-            ensure!(
-                (self.values - floor).is_multiple_of(2),
-                "odd number of pickle dictionary items"
-            );
-        }
+        check_mark_items(code, self.values - floor)?;
         self.values = floor;
         match code {
             b'1' => {}
@@ -140,6 +139,19 @@ impl StackDepth {
         self.values = self.values - pop + push;
         Ok(())
     }
+}
+
+fn check_mark_items(code: u8, items: usize) -> Result<()> {
+    if code == b'o' {
+        ensure!(items > 0, "pickle OBJ missing class operand");
+    }
+    if matches!(code, b'd' | b'u') {
+        ensure!(
+            items.is_multiple_of(2),
+            "odd number of pickle dictionary items"
+        );
+    }
+    Ok(())
 }
 
 fn stack_effect(code: u8) -> (usize, usize) {

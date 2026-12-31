@@ -301,34 +301,25 @@ fn strict_retains_completed_rows_on_late_stream_errors() {
     }
 }
 
-#[test]
-fn strict_rejects_broken_constructors_unsupported_dtypes_and_incomplete_builds() {
+fn assert_rejected_fixture_variants(cases: &[(&[u8], &[u8], &str)]) {
     let valid = decode_hex_fixture(PARSER_HEX_FIXTURE);
-    let cases: &[(&[u8], &[u8], &str)] = &[
+    for &(needle, replacement, reason) in cases {
+        let mut body = valid[11..].to_vec();
+        replace_fixture_bytes(&mut body, needle, replacement);
+        let output = strict_fixture(&framed_pickle(&[&body]));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{reason}");
+        assert!(stderr.contains(reason), "{stderr}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("(2, 4)"));
+    }
+}
+
+#[test]
+fn strict_rejects_broken_constructors_and_incomplete_builds() {
+    assert_rejected_fixture_variants(&[
         (b"\x93\x94\x8c\x02f4", b"N\x94\x8c\x02f4", "constructor"),
         (b"\x8c\x02f4", b"\x8c\x02i4", "unsupported dtype"),
         (b"\x8c\x02f4", b"C\x02f4", "Unicode dtype argument"),
-        (
-            b"K\x02K\x04\x86",
-            b"N",
-            "unrecognized ndarray shape operand",
-        ),
-        (b"K\x02K\x04\x86", b"h\xff", "unbound pickle memo slot 255"),
-        (
-            b"K\x02K\x04\x86",
-            b"NK\x04\x86",
-            "unrecognized ndarray shape operand",
-        ),
-        (
-            b"K\x02K\x04\x86",
-            b"\x8c\x01xK\x04\x86",
-            "unrecognized ndarray shape operand",
-        ),
-        (
-            b"K\x02K\x04\x86",
-            b"K\x02\x8a\x05\x00\x00\x00\x80\x00\x86",
-            "unrecognized ndarray shape operand",
-        ),
         (b"R\x94(K\x01", b"R\x94K\x01", "missing pickle MARK"),
         (b"b\x89C", b"Nb\x89C", "dtype state"),
         (
@@ -343,16 +334,29 @@ fn strict_rejects_broken_constructors_unsupported_dtypes_and_incomplete_builds()
         ),
         (b"t\x94b.", b"t\x94N.", "ndarray"),
         (b"t\x94b.", b"N\x94b.", "ndarray"),
+    ]);
+}
+
+#[test]
+fn strict_rejects_invalid_shape_operands() {
+    let bad_shapes: &[&[u8]] = &[
+        b"N",
+        b"]",
+        b"NK\x04\x86",
+        b"\x8c\x01xK\x04\x86",
+        b"K\x02\x8a\x09\x00\x00\x00\x00\x00\x00\x00\x80\x00\x86",
     ];
-    for &(needle, replacement, reason) in cases {
-        let mut body = valid[11..].to_vec();
-        replace_fixture_bytes(&mut body, needle, replacement);
-        let output = strict_fixture(&framed_pickle(&[&body]));
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success(), "{reason}");
-        assert!(stderr.contains(reason), "{stderr}");
-        assert!(!String::from_utf8_lossy(&output.stdout).contains("(2, 4)"));
+    for &shape in bad_shapes {
+        assert_rejected_fixture_variants(&[(
+            b"K\x02K\x04\x86",
+            shape,
+            "unrecognized ndarray shape operand",
+        )]);
     }
+    assert_rejected_fixture_variants(&[
+        (b"K\x02K\x04\x86", b"h\xff", "unbound pickle memo slot 255"),
+        (b"K\x02K\x04\x86", b"N\x89", "invalid ndarray dtype operand"),
+    ]);
 }
 
 #[test]
@@ -549,6 +553,7 @@ fn strict_matches_equivalent_numpy_reconstruction_operands() {
         (b"dtype\x94\x93", b"dtype\x9400cnumpy\ndtype\n"),
         (b"K\x00\x85", b"M\x00\x00\x85"),
         (b"K\x00\x85", b"J\x00\x00\x00\x00\x85"),
+        (b"K\x00\x85", b"(K\x00t"),
         (b"\x93\x94\x8c\x05numpy", b"\x93\x94(\x8c\x05numpy"),
     ];
     for &(needle, replacement) in changes {
@@ -569,6 +574,60 @@ fn strict_matches_equivalent_numpy_reconstruction_operands() {
             "{needle:?} -> {replacement:?}\n{stdout}"
         );
     }
+}
+
+#[test]
+fn strict_resolves_memoized_state_versions() {
+    let valid = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let mut body = valid[11..].to_vec();
+    replace_fixture_bytes(&mut body, b"h\x03\x8c\x05dtype", b"h\x05\x8c\x05dtype");
+    replace_fixture_bytes(&mut body, b"R\x94(K\x01", b"R\x94(h\x00");
+    replace_fixture_bytes(
+        &mut body,
+        b"(K\x03\x8c\x01<",
+        b"(j\x01\x00\x00\x00\x8c\x01<",
+    );
+    let output = strict_fixture(&framed_pickle(&[b"K\x01\x940K\x03\x940", &body]));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("(2, 4)"));
+}
+
+#[test]
+fn strict_reports_a_large_dimension_on_a_zero_element_array() {
+    let valid = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let mut body = valid[11..].to_vec();
+    replace_fixture_bytes(
+        &mut body,
+        b"K\x02K\x04\x86",
+        b"K\x00\x8a\x05\x00\x00\x00\x80\x00\x86",
+    );
+    let data = body.windows(2).rposition(|w| w == [b'C', 32]).unwrap();
+    body[data + 1] = 0;
+    body.drain(data + 2..data + 34);
+    let output = strict_fixture(&framed_pickle(&[&body]));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("(0, 2147483648)"));
+}
+
+#[test]
+fn strict_requires_a_class_operand_for_obj() {
+    let valid = strict_fixture(&framed_pickle(&[b"(cbuiltins\nlist\no."]));
+    assert!(
+        valid.status.success(),
+        "{}",
+        String::from_utf8_lossy(&valid.stderr)
+    );
+    let invalid = strict_fixture(&framed_pickle(&[b"(o."]));
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("OBJ missing class operand"));
 }
 
 #[test]

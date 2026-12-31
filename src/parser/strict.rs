@@ -6,9 +6,11 @@
 mod metadata;
 mod opcodes;
 
+use std::collections::HashSet;
+
 use anyhow::{Result, bail, ensure};
 
-use self::metadata::{ArrayShape, Dtype, Field, Metadata, Symbol, integer};
+use self::metadata::{ArrayShape, Dtype, Field, Metadata, Symbol};
 use self::opcodes::{Instruction, MemoOp};
 use super::{
     AnchorSource, DtypeAnchor, DtypeAnchorScan, OP_BINBYTES, OP_BINBYTES8, OP_BININT, OP_BININT1,
@@ -55,7 +57,7 @@ impl Scanner {
             skip(scan, op.pos, error);
         }
         if let Some(dtype) = built_dtype {
-            self.metadata.record_dtype(dtype.dtype, &dtype.memo_slots);
+            self.metadata.record_dtype(dtype.dtype, dtype.memo_slots);
             self.start_tensor(dtype.pos, dtype.dtype, dtype.array, scan);
         }
         Ok(())
@@ -159,7 +161,7 @@ struct PendingDtype {
     dtype: Dtype,
     array: Option<ArrayShape>,
     index: usize,
-    memo_slots: Vec<usize>,
+    memo_slots: HashSet<usize>,
 }
 
 impl PendingDtype {
@@ -174,15 +176,16 @@ impl PendingDtype {
             dtype,
             array,
             index: 0,
-            memo_slots: Vec::new(),
+            memo_slots: HashSet::new(),
         }
     }
 
     fn memoize(&mut self, slot: usize) {
-        self.memo_slots.retain(|&previous| previous != slot);
         // MEMOIZE immediately after REDUCE stores the object before BUILD.
         if self.index == POSTAMBLE.len() {
-            self.memo_slots.push(slot);
+            self.memo_slots.insert(slot);
+        } else {
+            self.memo_slots.remove(&slot);
         }
     }
 
@@ -190,7 +193,7 @@ impl PendingDtype {
         let Some(&expected) = POSTAMBLE.get(self.index) else {
             let index = self.index - POSTAMBLE.len();
             let complete = dtype_tuple_complete(index, op.code)?;
-            if index == 1 && integer(op) != Some(3) {
+            if index == 1 && symbol != Symbol::Integer(3) {
                 self.dtype = Dtype::InvalidVersion;
             }
             if index == 2 {
@@ -303,7 +306,8 @@ fn payload(op: Instruction<'_>) -> Result<State> {
 fn dtype_tuple_complete(index: usize, code: u8) -> Result<bool> {
     let valid = match index {
         0 => code == OP_MARK,
-        1 | 6..=8 => matches!(code, OP_BININT | OP_BININT1 | OP_BININT2),
+        1 => true, // The caller checks the resolved version.
+        6..=8 => matches!(code, OP_BININT | OP_BININT1 | OP_BININT2),
         // The caller validates the resolved operand, including memo lookups.
         2 => true,
         3..=5 => code == b'N',
