@@ -129,27 +129,38 @@ pub fn dissect_shard(path: &Path) -> Result<Vec<RawTensor>> {
 
 /// Extract tensors and return structured records for every skipped anchor.
 pub fn dissect_shard_with_diagnostics(path: &Path) -> Result<ShardDissection> {
-    dissect_shard_impl(path, false)
+    let bytes = map_shard(path)?;
+    Ok(extract_tensors_from_anchors(
+        path,
+        &bytes,
+        scan_dtype_anchors(&bytes),
+    ))
 }
 
-/// Dissect a shard and check the opcode boundaries of its stream, payloads
-/// and diagnostics. The scanner does not evaluate pickle stack semantics.
-pub fn dissect_shard_strict(path: &Path) -> Result<ShardDissection> {
-    dissect_shard_impl(path, true)
+/// Completed tensor rows can be recovered before a structural error interrupts the scan.
+pub struct StrictShardDissection {
+    pub parsed: ShardDissection,
+    pub stream_error: Option<anyhow::Error>,
 }
 
-fn dissect_shard_impl(path: &Path, strict: bool) -> Result<ShardDissection> {
+/// Check opcode and ndarray boundaries without executing the pickle.
+pub fn dissect_shard_strict(path: &Path) -> Result<StrictShardDissection> {
+    let bytes = map_shard(path)?;
+    let mut scan = DtypeAnchorScan::default();
+    let stream_error = strict::scan_dtype_anchors(&bytes, &mut scan).err();
+    let parsed = extract_tensors_from_anchors(path, &bytes, scan);
+    Ok(StrictShardDissection {
+        parsed,
+        stream_error,
+    })
+}
+
+fn map_shard(path: &Path) -> Result<Mmap> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     // Safety: the file is not mutated while the mmap is live.
     let mm = unsafe { Mmap::map(&file) }.with_context(|| format!("mmap {}", path.display()))?;
-    let bytes: &[u8] = &mm;
-    validate_pickle_proto4(bytes)?;
-    let scan = if strict {
-        strict::scan_dtype_anchors(bytes)?
-    } else {
-        scan_dtype_anchors(bytes)
-    };
-    Ok(extract_tensors_from_anchors(path, bytes, scan))
+    validate_pickle_proto4(&mm)?;
+    Ok(mm)
 }
 
 fn validate_pickle_proto4(bytes: &[u8]) -> Result<()> {

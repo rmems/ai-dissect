@@ -88,26 +88,33 @@ fn require_shards(shards: &[PathBuf], path: &Path, prefix: &str) -> Result<()> {
 /// Return a failure for unreadable shards and, in strict mode, for shards
 /// with recorded extraction failures. Always show any tensors the parser found.
 fn shard_failure(shard: &Path, require_all_shards: bool) -> Option<String> {
-    let result = if require_all_shards {
-        parser::dissect_shard_strict(shard)
-    } else {
-        parser::dissect_shard_with_diagnostics(shard)
-    };
-    let parsed = match result {
-        Ok(parsed) => parsed,
-        Err(error) => return Some(warn_shard_failure(shard, &format!("{error:#}"))),
-    };
-    print_entries(shard, &parsed.tensors);
-    if require_all_shards && let Some(first) = parsed.skipped_anchors.first() {
-        let detail = format!(
+    print_shard(shard, require_all_shards)
+        .err()
+        .map(|error| warn_shard_failure(shard, &format!("{error:#}")))
+}
+
+fn print_shard(shard: &Path, require_all_shards: bool) -> Result<()> {
+    if !require_all_shards {
+        print_entries(shard, &parser::dissect_shard(shard)?);
+        return Ok(());
+    }
+    let result = parser::dissect_shard_strict(shard)?;
+    let parsed = result.parsed;
+    if !parsed.tensors.is_empty() || result.stream_error.is_none() {
+        print_entries(shard, &parsed.tensors);
+    }
+    if let Some(error) = result.stream_error {
+        return Err(error);
+    }
+    if let Some(first) = parsed.skipped_anchors.first() {
+        bail!(
             "skipped {} tensor anchor(s), first at {:#x}: {}",
             parsed.skipped_anchors.len(),
             first.byte_offset,
             first.error
         );
-        return Some(warn_shard_failure(shard, &detail));
     }
-    None
+    Ok(())
 }
 
 fn warn_shard_failure(shard: &Path, detail: &str) -> String {

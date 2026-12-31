@@ -267,6 +267,113 @@ fn framed_pickle(frames: &[&[u8]]) -> Vec<u8> {
     stream
 }
 
+fn strict_fixture(bytes: &[u8]) -> std::process::Output {
+    let ckpt = tempfile::tempdir().expect("create checkpoint dir");
+    fs::write(ckpt.path().join("tensor0000.pkl"), bytes).expect("write shard");
+    run_dissect_cli(ckpt.path(), &["--require-all-shards"])
+}
+
+fn replace_fixture_bytes(body: &mut Vec<u8>, needle: &[u8], replacement: &[u8]) {
+    let pos = body
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("fixture opcodes");
+    body.splice(pos..pos + needle.len(), replacement.iter().copied());
+}
+
+#[test]
+fn strict_retains_completed_rows_on_late_stream_errors() {
+    let valid = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let body = &valid[11..valid.len() - 1];
+    for bytes in [
+        valid[..valid.len() - 1].to_vec(),
+        framed_pickle(&[body]),
+        framed_pickle(&[body, b"\xff."]),
+    ] {
+        let output = strict_fixture(&bytes);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("selected=1, parsed=0, failed=1"),
+            "{stderr}"
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("(2, 4)"));
+    }
+}
+
+#[test]
+fn strict_rejects_broken_constructors_unsupported_dtypes_and_incomplete_builds() {
+    let valid = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let cases: &[(&[u8], &[u8], &str)] = &[
+        (b"\x93\x94\x8c\x02f4", b"N\x94\x8c\x02f4", "constructor"),
+        (b"\x8c\x02f4", b"\x8c\x02i4", "unsupported dtype"),
+        (b"b\x89C", b"Nb\x89C", "dtype state"),
+        (b"t\x94b.", b"t\x94N.", "ndarray"),
+        (b"t\x94b.", b"N\x94b.", "ndarray"),
+    ];
+    for &(needle, replacement, reason) in cases {
+        let mut body = valid[11..].to_vec();
+        replace_fixture_bytes(&mut body, needle, replacement);
+        let output = strict_fixture(&framed_pickle(&[&body]));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{reason}");
+        assert!(stderr.contains(reason), "{stderr}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("(2, 4)"));
+    }
+}
+
+#[test]
+fn strict_distinguishes_memoized_metadata_from_dtype_constructors() {
+    let valid = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let mut body = valid[11..valid.len() - 1].to_vec();
+    // Slot 3 is an ordinary dictionary key. Slot 12 is numpy.dtype.
+    body.extend_from_slice(b"}h\x03\x8c\x02f4s\x86.");
+    let output = strict_fixture(&framed_pickle(&[&body]));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout)
+            .matches("(2, 4)")
+            .count(),
+        1
+    );
+
+    let mut second = valid.clone();
+    replace_fixture_bytes(&mut second, b"h\x03\x8c\x05dtype\x94\x93\x94", b"h\x0c");
+    let output = strict_fixture(&pack_two_fixture_tensors(&valid, &second));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout)
+            .matches("(2, 4)")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn strict_decodes_mark_valued_dimensions_at_opcode_boundaries() {
+    let valid = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let mut body = valid[11..].to_vec();
+    replace_fixture_bytes(&mut body, b"K\x02K\x04\x86", b"(K\x01K\x01K\x01K\x28t");
+    let data = body.windows(2).rposition(|w| w == [b'C', 32]).unwrap();
+    body[data + 1] = 160;
+    body.splice(data + 2..data + 34, [0; 160]);
+    let output = strict_fixture(&framed_pickle(&[&body]));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("(1, 1, 1, 40)"));
+}
+
 #[test]
 fn dissect_strict_requires_a_complete_stream_and_a_stop_opcode() {
     let ckpt = tempfile::tempdir().expect("create checkpoint dir");
@@ -378,9 +485,11 @@ fn dissect_strict_does_not_borrow_the_next_arrays_payload() {
     let ckpt = tempfile::tempdir().expect("create checkpoint dir");
     let valid = decode_hex_fixture(PARSER_HEX_FIXTURE);
     let mut missing = valid.clone();
+    replace_fixture_bytes(&mut missing, b"K\x02K\x04\x86", b"K\x04K\x02\x86");
     let data = missing.windows(2).rposition(|w| w == [b'C', 32]).unwrap();
     missing.splice(data..data + 34, *b"N");
     let partial = pack_two_fixture_tensors(&missing, &valid);
+    let first_tag = partial.windows(4).position(|w| w == b"\x8c\x02f4").unwrap();
     fs::write(ckpt.path().join("tensor0000.pkl"), partial).expect("write partial fixture");
 
     let strict = run_dissect_cli(ckpt.path(), &["--require-all-shards"]);
@@ -388,11 +497,16 @@ fn dissect_strict_does_not_borrow_the_next_arrays_payload() {
     assert!(!strict.status.success(), "{stderr}");
     assert!(stderr.contains("missing ndarray payload"), "{stderr}");
     assert!(
+        stderr.contains(&format!("first at {first_tag:#x}")),
+        "{stderr}"
+    );
+    assert!(
         stderr.contains("selected=1, parsed=0, failed=1"),
         "{stderr}"
     );
     let stdout = String::from_utf8_lossy(&strict.stdout);
     assert_eq!(stdout.matches("(2, 4)").count(), 1, "{stdout}");
+    assert!(!stdout.contains("(4, 2)"), "{stdout}");
 }
 
 #[test]
