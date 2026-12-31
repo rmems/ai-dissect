@@ -8,12 +8,12 @@ mod opcodes;
 
 use anyhow::{Result, bail, ensure};
 
-use self::metadata::{ArrayShape, Field, Metadata, Symbol};
+use self::metadata::{ArrayShape, Dtype, Field, Metadata, Symbol};
 use self::opcodes::Instruction;
 use super::{
-    AnchorSource, DtypeAnchor, DtypeAnchorScan, OP_BINBYTES, OP_BINBYTES8, OP_BINGET, OP_BININT,
-    OP_BININT1, OP_BININT2, OP_LONG_BINGET, OP_MARK, OP_NEWFALSE, OP_NEWTRUE, OP_SHORT_BINBYTES,
-    OP_SHORT_BINUNICODE, OP_TUPLE, OP_TUPLE3, SkippedAnchor, TensorDType,
+    AnchorSource, DtypeAnchor, DtypeAnchorScan, OP_BINBYTES, OP_BINBYTES8, OP_BININT, OP_BININT1,
+    OP_BININT2, OP_MARK, OP_NEWFALSE, OP_NEWTRUE, OP_SHORT_BINBYTES, OP_SHORT_BINUNICODE, OP_TUPLE,
+    OP_TUPLE3, SkippedAnchor, TensorDType,
 };
 
 pub(super) fn scan_dtype_anchors(bytes: &[u8], scan: &mut DtypeAnchorScan) -> Result<()> {
@@ -66,7 +66,7 @@ impl Scanner {
                 Err(err) => scan.skipped.push(pending.failure(&err.to_string())),
             }
         } else if let Some(dtype) = self.dtype.take() {
-            return self.advance_dtype(op, dtype, scan);
+            return self.advance_dtype(op, symbol, dtype, scan);
         } else {
             self.start_dtype(op, symbol, scan);
         }
@@ -76,10 +76,11 @@ impl Scanner {
     fn advance_dtype(
         &mut self,
         op: Instruction<'_>,
+        symbol: Symbol,
         mut dtype: PendingDtype,
         scan: &mut DtypeAnchorScan,
     ) -> Option<PendingDtype> {
-        match dtype.advance(op.code) {
+        match dtype.advance(op.code, symbol) {
             Ok(false) => self.dtype = Some(dtype),
             Ok(true) => return Some(dtype),
             Err(error) if dtype.array.is_some() => skip(scan, dtype.pos, &error.to_string()),
@@ -118,7 +119,7 @@ impl Scanner {
     fn start_tensor(
         &mut self,
         pos: usize,
-        dtype: Option<TensorDType>,
+        dtype: Dtype,
         array: Option<ArrayShape>,
         scan: &mut DtypeAnchorScan,
     ) {
@@ -146,7 +147,7 @@ const POSTAMBLE: &[u8] = &[OP_NEWFALSE, OP_NEWTRUE, OP_TUPLE3, b'R'];
 
 struct PendingDtype {
     pos: usize,
-    dtype: Option<TensorDType>,
+    dtype: Dtype,
     array: Option<ArrayShape>,
     index: usize,
     memo_slots: Vec<usize>,
@@ -155,9 +156,9 @@ struct PendingDtype {
 impl PendingDtype {
     fn new(op: Instruction<'_>, array: Option<ArrayShape>) -> Self {
         let dtype = match op.data {
-            b"f4" => Some(TensorDType::F32),
-            b"i1" => Some(TensorDType::I8),
-            _ => None,
+            b"f4" => Dtype::Supported(TensorDType::F32),
+            b"i1" => Dtype::Supported(TensorDType::I8),
+            _ => Dtype::Unsupported,
         };
         Self {
             pos: op.pos,
@@ -175,15 +176,28 @@ impl PendingDtype {
         }
     }
 
-    fn advance(&mut self, code: u8) -> Result<bool> {
+    fn advance(&mut self, code: u8, symbol: Symbol) -> Result<bool> {
         let Some(&expected) = POSTAMBLE.get(self.index) else {
-            let complete = dtype_tuple_complete(self.index - POSTAMBLE.len(), code)?;
+            let index = self.index - POSTAMBLE.len();
+            let complete = dtype_tuple_complete(index, code)?;
+            if index == 2 {
+                self.dtype = validate_byte_order(self.dtype, symbol);
+            }
             self.index += 1;
             return Ok(complete);
         };
         ensure!(code == expected, "malformed dtype postamble");
         self.index += 1;
         Ok(false)
+    }
+}
+
+fn validate_byte_order(dtype: Dtype, symbol: Symbol) -> Dtype {
+    match (dtype, symbol) {
+        (Dtype::Supported(_), Symbol::LittleEndian)
+        | (Dtype::Supported(TensorDType::I8), Symbol::ByteOrderIndependent) => dtype,
+        (Dtype::Supported(_), _) => Dtype::InvalidByteOrder,
+        _ => dtype,
     }
 }
 
@@ -202,10 +216,12 @@ struct PendingTensor {
 }
 
 impl PendingTensor {
-    fn new(tag_pos: usize, dtype: Option<TensorDType>, array: ArrayShape) -> Result<Self> {
+    fn new(tag_pos: usize, dtype: Dtype, array: ArrayShape) -> Result<Self> {
         let shape = array.validated()?;
-        let Some(dtype) = dtype else {
-            bail!("unsupported dtype in ndarray state")
+        let dtype = match dtype {
+            Dtype::Supported(dtype) => dtype,
+            Dtype::Unsupported => bail!("unsupported dtype in ndarray state"),
+            Dtype::InvalidByteOrder => bail!("invalid or unsupported dtype byte order"),
         };
         Ok(Self {
             tag_pos,
@@ -274,10 +290,8 @@ fn dtype_tuple_complete(index: usize, code: u8) -> Result<bool> {
     let valid = match index {
         0 => code == OP_MARK,
         1 | 6..=8 => matches!(code, OP_BININT | OP_BININT1 | OP_BININT2),
-        2 => matches!(
-            code,
-            OP_SHORT_BINUNICODE | b'X' | 0x8d | OP_BINGET | OP_LONG_BINGET
-        ),
+        // The caller validates the resolved operand, including memo lookups.
+        2 => true,
         3..=5 => code == b'N',
         9 => code == OP_TUPLE,
         10 => code == b'b',

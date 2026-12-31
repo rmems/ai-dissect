@@ -18,9 +18,18 @@ pub(super) enum Symbol {
     Numpy,
     DtypeName,
     Constructor,
-    Dtype(Option<TensorDType>),
+    Dtype(Dtype),
+    LittleEndian,
+    ByteOrderIndependent,
     #[default]
     Other,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Dtype {
+    Supported(TensorDType),
+    Unsupported,
+    InvalidByteOrder,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -87,7 +96,7 @@ pub(super) struct Metadata {
     memo: HashMap<usize, Symbol>,
     memoized_shapes: HashMap<usize, Rc<[i32]>>,
     recent: [Symbol; 2],
-    integers: Vec<i32>,
+    dimensions: Vec<Option<i32>>,
     prefix: ShapePrefix,
     pub array: Option<ArrayShape>,
 }
@@ -114,7 +123,7 @@ impl Metadata {
         Some(slot)
     }
 
-    pub fn record_dtype(&mut self, dtype: Option<TensorDType>, slots: &[usize]) {
+    pub fn record_dtype(&mut self, dtype: Dtype, slots: &[usize]) {
         let symbol = Symbol::Dtype(dtype);
         self.recent[1] = symbol;
         for &slot in slots {
@@ -145,22 +154,29 @@ impl Metadata {
     }
 
     fn observe_shape(&mut self, op: Instruction<'_>) {
-        if let Some(value) = integer(op) {
-            self.integers.push(value);
-            return;
-        }
-        if let Some(shape) = self.decode_shape(op.code) {
+        if let Some(shape) = self
+            .decode_shape(op.code)
+            .or_else(|| self.referenced_shape(op))
+        {
             self.array = Some(shape);
         }
+        if let Some(value) = integer(op) {
+            self.dimensions.push(Some(value));
+            return;
+        }
+        if op.code == b'N' && !self.dimensions.is_empty() {
+            self.dimensions.push(None);
+            return;
+        }
         self.prefix = self.next_prefix(op.code);
-        self.integers.clear();
+        self.dimensions.clear();
     }
 
     fn next_prefix(&self, code: u8) -> ShapePrefix {
-        match (code, self.prefix, self.integers.as_slice()) {
+        match (code, self.prefix, self.dimensions.as_slice()) {
             (b'R', _, _) => ShapePrefix::AfterReduce,
             (OP_MARK, ShapePrefix::AfterReduce, []) => ShapePrefix::ArrayMark,
-            (OP_MARK, ShapePrefix::AfterReduce | ShapePrefix::ArrayMark, [1]) => {
+            (OP_MARK, ShapePrefix::AfterReduce | ShapePrefix::ArrayMark, [Some(1)]) => {
                 ShapePrefix::Dimensions {
                     has_array_mark: matches!(self.prefix, ShapePrefix::ArrayMark),
                 }
@@ -188,22 +204,42 @@ impl Metadata {
     fn decode_shape(&self, code: u8) -> Option<ArrayShape> {
         let (dims, has_mark) = match (self.prefix, code) {
             (ShapePrefix::Dimensions { has_array_mark }, OP_TUPLE) => {
-                (self.integers.as_slice(), has_array_mark)
+                (collect_dims(&self.dimensions), has_array_mark)
             }
             (
                 ShapePrefix::AfterReduce | ShapePrefix::ArrayMark,
                 OP_EMPTY_TUPLE | OP_TUPLE1..=OP_TUPLE3,
             ) => (
-                fixed_dims(code, &self.integers)?,
+                fixed_shape(code, &self.dimensions)?,
                 matches!(self.prefix, ShapePrefix::ArrayMark),
             ),
             _ => return None,
         };
         Some(ArrayShape {
-            dims: Some(Rc::from(dims)),
+            dims,
             field: Field::Shape,
             has_mark,
         })
+    }
+
+    fn referenced_shape(&self, op: Instruction<'_>) -> Option<ArrayShape> {
+        match (self.prefix, self.dimensions.as_slice(), op.code) {
+            (
+                ShapePrefix::AfterReduce | ShapePrefix::ArrayMark,
+                [Some(1)],
+                b'N' | OP_BINGET | OP_LONG_BINGET,
+            ) => {
+                // A shape field is present even if its operand cannot be decoded.
+                Some(ArrayShape {
+                    dims: memo_slot(op)
+                        .and_then(|slot| self.memoized_shapes.get(&slot))
+                        .cloned(),
+                    field: Field::Shape,
+                    has_mark: matches!(self.prefix, ShapePrefix::ArrayMark),
+                })
+            }
+            _ => None,
+        }
     }
 
     pub fn has_constructor(&self) -> bool {
@@ -219,21 +255,31 @@ fn memo_slot(op: Instruction<'_>) -> Option<usize> {
     }
 }
 
-fn fixed_dims(code: u8, integers: &[i32]) -> Option<&[i32]> {
+fn fixed_shape(code: u8, operands: &[Option<i32>]) -> Option<Option<Rc<[i32]>>> {
+    let [Some(1), dims @ ..] = operands else {
+        return None;
+    };
     let rank = match code {
         OP_EMPTY_TUPLE => 0,
         _ => usize::from(code - OP_TUPLE1 + 1),
     };
-    match integers {
-        [1, dims @ ..] if dims.len() == rank => Some(dims),
-        _ => None,
+    if dims.len() == rank {
+        Some(collect_dims(dims))
+    } else {
+        Some(None)
     }
+}
+
+fn collect_dims(operands: &[Option<i32>]) -> Option<Rc<[i32]>> {
+    operands.iter().copied().collect()
 }
 
 fn string_symbol(data: &[u8]) -> Symbol {
     match data {
         b"numpy" => Symbol::Numpy,
         b"dtype" => Symbol::DtypeName,
+        b"<" => Symbol::LittleEndian,
+        b"|" => Symbol::ByteOrderIndependent,
         _ => Symbol::Other,
     }
 }

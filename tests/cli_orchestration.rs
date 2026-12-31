@@ -308,6 +308,21 @@ fn strict_rejects_broken_constructors_unsupported_dtypes_and_incomplete_builds()
         (b"\x93\x94\x8c\x02f4", b"N\x94\x8c\x02f4", "constructor"),
         (b"\x8c\x02f4", b"\x8c\x02i4", "unsupported dtype"),
         (b"\x8c\x02f4", b"C\x02f4", "Unicode dtype argument"),
+        (
+            b"K\x02K\x04\x86",
+            b"N",
+            "unrecognized ndarray shape operand",
+        ),
+        (
+            b"K\x02K\x04\x86",
+            b"h\xff",
+            "unrecognized ndarray shape operand",
+        ),
+        (
+            b"K\x02K\x04\x86",
+            b"NK\x04\x86",
+            "unrecognized ndarray shape operand",
+        ),
         (b"R\x94(K\x01", b"R\x94K\x01", "missing ndarray state MARK"),
         (b"b\x89C", b"Nb\x89C", "dtype state"),
         (b"t\x94b.", b"t\x94N.", "ndarray"),
@@ -347,6 +362,99 @@ fn strict_accepts_arrays_sharing_a_built_dtype() {
             "{stdout}"
         );
     }
+}
+
+#[test]
+fn strict_resolves_a_direct_shape_reference() {
+    let first = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let mut second = first.clone();
+    // Slot 10 holds the first array's shape for reuse in the second array.
+    replace_fixture_bytes(&mut second, b"K\x02K\x04\x86\x94", b"h\x0a");
+    let output = strict_fixture(&pack_two_fixture_tensors(&first, &second));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout.matches("(2, 4)").count(), 2, "{stdout}");
+}
+
+#[test]
+fn strict_rejects_invalid_dtype_byte_orders() {
+    let valid = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    for order in [
+        &b"\x8c\x01>"[..],
+        b"\x8c\x01|",
+        b"\x8c\x01?",
+        b"h\xff",
+        b"h\x03",
+        b"j\xff\x00\x00\x00",
+    ] {
+        let mut body = valid[11..].to_vec();
+        replace_fixture_bytes(&mut body, b"\x8c\x01<", order);
+        let output = strict_fixture(&framed_pickle(&[&body]));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "accepted {order:?}");
+        assert!(stderr.contains("dtype byte order"), "{stderr}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("(2, 4)"));
+    }
+}
+
+#[test]
+fn strict_retains_invalid_byte_order_for_reused_dtype() {
+    let mut first = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let mut second = first.clone();
+    replace_fixture_bytes(&mut first, b"\x8c\x01<", b"\x8c\x01>");
+    replace_fixture_bytes(&mut second, b"K\x02K\x04\x86", b"K\x04K\x02\x86");
+    let start = second.windows(2).position(|w| w == b"h\x03").unwrap();
+    let end = second.windows(3).position(|w| w == b"b\x89C").unwrap();
+    second.splice(start..end + 1, *b"h\x0f");
+    let output = strict_fixture(&pack_two_fixture_tensors(&first, &second));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("skipped 2 tensor anchor(s)"), "{stderr}");
+    assert!(stderr.contains("dtype byte order"), "{stderr}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains("(2, 4)") && !stdout.contains("(4, 2)"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn strict_accepts_memoized_little_endian_and_byte_order_free_int8() {
+    let valid = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let mut second = valid.clone();
+    for order in [&b"h\x10"[..], b"j\x10\x00\x00\x00"] {
+        second.clone_from(&valid);
+        // Slot 16 holds the first dtype's "<" byte-order string.
+        replace_fixture_bytes(&mut second, b"\x8c\x01<", order);
+        let output = strict_fixture(&pack_two_fixture_tensors(&valid, &second));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout)
+                .matches("(2, 4)")
+                .count(),
+            2
+        );
+    }
+
+    let mut body = valid[11..].to_vec();
+    replace_fixture_bytes(&mut body, b"\x8c\x02f4", b"\x8c\x02i1");
+    replace_fixture_bytes(&mut body, b"\x8c\x01<", b"\x8c\x01|");
+    replace_fixture_bytes(&mut body, b"K\x02K\x04\x86", b"K\x08K\x04\x86");
+    let output = strict_fixture(&framed_pickle(&[&body]));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("(8, 4)"));
 }
 
 #[test]
