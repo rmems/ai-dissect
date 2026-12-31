@@ -46,8 +46,8 @@ impl Scanner {
         }
         let symbol = self.metadata.symbol(op);
         let built_dtype = self.step(op, symbol, scan);
-        if self.metadata.observe(op, symbol) {
-            skip(scan, op.pos, "invalid ndarray dtype operand");
+        if let Some(error) = self.metadata.observe(op, symbol) {
+            skip(scan, op.pos, error);
         }
         if let Some(dtype) = built_dtype {
             self.metadata.record_dtype(dtype.dtype, &dtype.memo_slots);

@@ -19,7 +19,7 @@ pub(super) struct Instruction<'a> {
 pub(super) fn walk(bytes: &[u8], mut visit: impl FnMut(Instruction<'_>)) -> Result<()> {
     let mut cursor = 2; // PROTO and version checked by the caller.
     let mut frame_end = None;
-    let mut saw_value = false;
+    let mut stack = StackDepth::default();
     while let Some(&code) = bytes.get(cursor) {
         if frame_end == Some(cursor) {
             frame_end = None;
@@ -37,20 +37,82 @@ pub(super) fn walk(bytes: &[u8], mut visit: impl FnMut(Instruction<'_>)) -> Resu
         }
         let op = instruction(bytes, cursor, frame_end)?;
         if code == STOP {
-            return check_stop(op.end, bytes.len(), frame_end, saw_value);
+            return check_stop(op.end, bytes.len(), frame_end, stack.has_result());
         }
+        stack
+            .advance(code)
+            .with_context(|| format!("pickle stack at {cursor:#x}"))?;
         visit(op);
         cursor = op.end;
-        saw_value = true;
     }
     bail!("truncated pickle stream: missing STOP")
 }
 
-fn check_stop(end: usize, len: usize, frame_end: Option<usize>, saw_value: bool) -> Result<()> {
-    ensure!(saw_value, "pickle STOP before any value");
+fn check_stop(end: usize, len: usize, frame_end: Option<usize>, has_result: bool) -> Result<()> {
+    ensure!(has_result, "pickle STOP has no result");
     ensure!(end == len, "trailing bytes after pickle STOP");
     ensure!(frame_end.unwrap_or(end) == end, "truncated pickle FRAME");
     Ok(())
+}
+
+// Track operand counts and MARK depth only. No opcode evaluates an object.
+#[derive(Default)]
+struct StackDepth {
+    values: usize,
+    marks: Vec<usize>,
+}
+
+impl StackDepth {
+    fn has_result(&self) -> bool {
+        self.values > self.mark_floor()
+    }
+
+    fn mark_floor(&self) -> usize {
+        self.marks.last().copied().unwrap_or(0)
+    }
+
+    fn advance(&mut self, code: u8) -> Result<()> {
+        match code {
+            b'(' => self.marks.push(self.values),
+            b'0' if !self.has_result() && self.marks.pop().is_some() => {}
+            b'1' | b'd' | b'e' | b'i' | b'l' | b'o' | b't' | b'u' | 0x90 | 0x91 => {
+                self.finish_mark(code)?;
+            }
+            _ => self.apply_effect(code)?,
+        }
+        Ok(())
+    }
+
+    fn finish_mark(&mut self, code: u8) -> Result<()> {
+        self.values = self.marks.pop().context("missing pickle MARK")?;
+        match code {
+            b'1' => {}
+            b'e' | b'u' | 0x90 => ensure!(self.has_result(), "missing pickle container"),
+            _ => self.values += 1,
+        }
+        Ok(())
+    }
+
+    fn apply_effect(&mut self, code: u8) -> Result<()> {
+        let (pop, push) = stack_effect(code);
+        ensure!(
+            self.values - self.mark_floor() >= pop,
+            "pickle stack underflow"
+        );
+        self.values = self.values - pop + push;
+        Ok(())
+    }
+}
+
+fn stack_effect(code: u8) -> (usize, usize) {
+    match code {
+        b'0' => (1, 0),
+        b'2' => (1, 2),
+        b'Q' | 0x85 | b'p' | b'q' | b'r' | 0x94 => (1, 1),
+        b'R' | b'a' | b'b' | 0x81 | 0x86 | 0x93 => (2, 1),
+        b's' | 0x87 | 0x92 => (3, 1),
+        _ => (0, 1),
+    }
 }
 
 fn instruction(bytes: &[u8], pos: usize, frame_end: Option<usize>) -> Result<Instruction<'_>> {

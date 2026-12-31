@@ -23,6 +23,7 @@ pub(super) enum Symbol {
     NdarrayName,
     Ndarray,
     ReconstructTypeCode,
+    ReconstructArgs,
     Constructor,
     Dtype(Dtype),
     LittleEndian,
@@ -56,6 +57,8 @@ pub(super) enum Field {
     Shape,
     Module,
     Name,
+    PoppedName,
+    PoppedModule,
     Constructor,
     DamagedConstructor,
     ReplacedShape,
@@ -83,8 +86,12 @@ impl ArrayShape {
         self.field = match (self.field, code, symbol) {
             (Field::Shape, _, Symbol::Numpy) => Field::Module,
             (Field::Module, _, Symbol::DtypeName) => Field::Name,
+            (Field::Name, b'0', _) => Field::PoppedName,
+            (Field::PoppedName, b'0', _) => Field::PoppedModule,
             (Field::Name, _, Symbol::Other) => Field::DamagedConstructor,
-            (Field::Shape | Field::Name, _, Symbol::Constructor) => Field::Constructor,
+            (Field::Shape | Field::Name | Field::PoppedModule, _, Symbol::Constructor) => {
+                Field::Constructor
+            }
             (Field::Shape, b'0', _) => {
                 self.dims = None;
                 Field::ReplacedShape
@@ -136,16 +143,31 @@ impl Metadata {
         }
     }
 
-    /// Return true when an ndarray dtype field was abandoned without a match.
-    pub fn observe(&mut self, op: Instruction<'_>, symbol: Symbol) -> bool {
+    pub fn observe(&mut self, op: Instruction<'_>, symbol: Symbol) -> Option<&'static str> {
+        let error = self.state_version_error(op);
         self.recent = [self.recent[1], symbol];
         self.tuple_value = self.tuple_value(op);
         let abandoned = self.advance_array(op, symbol);
         let reconstructed = self
             .reconstruction
             .advance(op, symbol, self.tuple_value.as_deref());
+        if matches!(self.reconstruction.stage, ReconstructStage::Arguments) {
+            self.recent[1] = Symbol::ReconstructArgs;
+        }
         self.observe_shape(op, reconstructed);
-        abandoned
+        error.or(abandoned.then_some("invalid ndarray dtype operand"))
+    }
+
+    fn state_version_error(&self, op: Instruction<'_>) -> Option<&'static str> {
+        if !matches!(
+            self.prefix,
+            ShapePrefix::AfterReduce | ShapePrefix::ArrayMark
+        ) || !self.dimensions.is_empty()
+            || op.code == OP_MARK
+        {
+            return None;
+        }
+        (integer(op) != Some(1)).then_some("unsupported ndarray state version")
     }
 
     fn advance_array(&mut self, op: Instruction<'_>, symbol: Symbol) -> bool {
@@ -203,6 +225,7 @@ impl Metadata {
         match op.code {
             0x8c | b'X' | 0x8d => string_symbol(op.data),
             OP_STACK_GLOBAL => global_symbol(self.recent),
+            b'c' => direct_global_symbol(op.data),
             OP_BINGET => self.lookup(op.data[0] as usize),
             OP_LONG_BINGET => self.lookup(u32::from_le_bytes(op.data.try_into().unwrap()) as usize),
             b'C' | b'B' | 0x8e if op.data == b"b" => Symbol::ReconstructTypeCode,
@@ -283,12 +306,13 @@ impl Metadata {
 }
 
 #[derive(Clone, Copy, Default)]
-enum Reconstruction {
+enum ReconstructStage {
     #[default]
     Other,
     Callable,
     Module,
     ClassName,
+    PoppedName,
     Class,
     Zero,
     Shape,
@@ -296,29 +320,58 @@ enum Reconstruction {
     Arguments,
 }
 
+#[derive(Default)]
+struct Reconstruction {
+    stage: ReconstructStage,
+    marked: bool,
+}
+
 impl Reconstruction {
     fn advance(&mut self, op: Instruction<'_>, symbol: Symbol, tuple: Option<&[i32]>) -> bool {
-        let is_ndarray = matches!((*self, op.code), (Self::Arguments, b'R'));
-        *self = match (*self, symbol) {
-            (_, Symbol::Reconstruct) => Self::Callable,
-            (Self::Callable, Symbol::Numpy) => Self::Module,
-            (Self::Module, Symbol::NdarrayName) => Self::ClassName,
-            (Self::Callable | Self::ClassName, Symbol::Ndarray) => Self::Class,
-            (Self::Shape, Symbol::ReconstructTypeCode) => Self::TypeCode,
+        use ReconstructStage::*;
+        let is_ndarray = matches!((self.stage, op.code), (Arguments, b'R'));
+        self.stage = match (self.stage, symbol) {
+            (_, Symbol::Reconstruct) => {
+                self.marked = false;
+                Callable
+            }
+            (Callable, Symbol::Numpy) => Module,
+            (Module, Symbol::NdarrayName) => ClassName,
+            (Callable | ClassName, Symbol::Ndarray) => Class,
+            (Shape, Symbol::ReconstructTypeCode) => TypeCode,
+            (Callable, Symbol::ReconstructArgs) => Arguments,
             _ => self.advance_opcode(op, tuple),
         };
         is_ndarray
     }
 
-    fn advance_opcode(self, op: Instruction<'_>, tuple: Option<&[i32]>) -> Self {
-        match (self, op.code, tuple) {
-            (Self::Class, OP_BININT1, _) if op.data == [0] => Self::Zero,
-            (Self::Zero, OP_TUPLE1, _) => Self::Shape,
-            (Self::Class, OP_BINGET | OP_LONG_BINGET, Some([0])) => Self::Shape,
-            (Self::TypeCode, OP_TUPLE3, _) => Self::Arguments,
-            _ => Self::Other,
+    fn advance_opcode(&mut self, op: Instruction<'_>, tuple: Option<&[i32]>) -> ReconstructStage {
+        use ReconstructStage::*;
+        match (self.stage, op.code, tuple) {
+            (ClassName, b'0', _) => PoppedName,
+            (PoppedName, b'0', _) => Callable,
+            (Callable, OP_MARK, _) if !self.marked => {
+                self.marked = true;
+                Callable
+            }
+            (Class, _, _) if integer(op) == Some(0) => Zero,
+            (Zero, OP_TUPLE1, _) => Shape,
+            (Class, OP_BINGET | OP_LONG_BINGET, Some([0])) => Shape,
+            (TypeCode, OP_TUPLE3, _) if !self.marked => Arguments,
+            (TypeCode, OP_TUPLE, _) if self.marked => Arguments,
+            _ => Other,
         }
     }
+}
+
+fn direct_global_symbol(data: &[u8]) -> Symbol {
+    let Some(end) = memchr::memchr(b'\n', data) else {
+        return Symbol::Other;
+    };
+    global_symbol([
+        string_symbol(&data[..end]),
+        string_symbol(&data[end + 1..data.len() - 1]),
+    ])
 }
 
 fn global_symbol(names: [Symbol; 2]) -> Symbol {

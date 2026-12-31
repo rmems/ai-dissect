@@ -323,7 +323,7 @@ fn strict_rejects_broken_constructors_unsupported_dtypes_and_incomplete_builds()
             b"NK\x04\x86",
             "unrecognized ndarray shape operand",
         ),
-        (b"R\x94(K\x01", b"R\x94K\x01", "missing ndarray state MARK"),
+        (b"R\x94(K\x01", b"R\x94K\x01", "missing pickle MARK"),
         (b"b\x89C", b"Nb\x89C", "dtype state"),
         (
             b"(K\x03\x8c\x01<",
@@ -408,6 +408,103 @@ fn strict_resolves_shape_memoized_before_the_first_array() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(stdout.matches("(2, 4)").count(), 1, "{stdout}");
+}
+
+#[test]
+fn strict_rejects_unsupported_ndarray_state_versions() {
+    let fixture = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    for version in [2, 255] {
+        let mut body = fixture[11..].to_vec();
+        replace_fixture_bytes(
+            &mut body,
+            b"R\x94(K\x01",
+            &[b'R', 0x94, b'(', b'K', version],
+        );
+        let output = strict_fixture(&framed_pickle(&[&body]));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "accepted version {version}");
+        assert!(
+            stderr.contains("unsupported ndarray state version"),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn strict_requires_value_at_stop_after_pop() {
+    for body in [&b"N0."[..], b"(N1.", b"NN\x860.", b"N(."] {
+        let empty = strict_fixture(&framed_pickle(&[body]));
+        assert!(!empty.status.success(), "{body:?}");
+        assert!(String::from_utf8_lossy(&empty.stderr).contains("no result"));
+    }
+
+    for body in [&b"NN0."[..], b"N(N1.", b"NN\x860N."] {
+        let output = strict_fixture(&framed_pickle(&[body]));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn strict_matches_equivalent_numpy_reconstruction_operands() {
+    let fixture = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let changes: &[(&[u8], &[u8])] = &[
+        (
+            b"_reconstruct\x94\x93",
+            b"_reconstruct\x9400cnumpy._core.multiarray\n_reconstruct\n",
+        ),
+        (b"ndarray\x94\x93", b"ndarray\x9400cnumpy\nndarray\n"),
+        (b"dtype\x94\x93", b"dtype\x9400cnumpy\ndtype\n"),
+        (b"K\x00\x85", b"M\x00\x00\x85"),
+        (b"K\x00\x85", b"J\x00\x00\x00\x00\x85"),
+        (b"\x93\x94\x8c\x05numpy", b"\x93\x94(\x8c\x05numpy"),
+    ];
+    for &(needle, replacement) in changes {
+        let mut body = fixture[11..].to_vec();
+        replace_fixture_bytes(&mut body, needle, replacement);
+        if replacement == b"\x93\x94(\x8c\x05numpy" {
+            replace_fixture_bytes(&mut body, b"C\x01b\x94\x87", b"C\x01b\x94t");
+        }
+        let output = strict_fixture(&framed_pickle(&[&body]));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            stdout.contains("(2, 4)"),
+            "{needle:?} -> {replacement:?}\n{stdout}"
+        );
+    }
+}
+
+#[test]
+fn strict_accepts_memoized_reconstruction_argument_tuple() {
+    let literal = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let mut first = literal.clone();
+    replace_fixture_bytes(
+        &mut first,
+        b"_reconstruct\x94\x93",
+        b"_reconstruct\x9400cnumpy.core.multiarray\n_reconstruct\n",
+    );
+    let second = literal;
+    let state = second.windows(4).position(|w| w == b"R\x94(K").unwrap() + 2;
+    for args in [&b"h\x02h\x08R"[..], b"h\x02j\x08\x00\x00\x00R"] {
+        let mut memoized = second.clone();
+        memoized.splice(11..state, args.iter().copied());
+        let output = strict_fixture(&pack_two_fixture_tensors(&first, &memoized));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(stdout.matches("(2, 4)").count(), 2, "{stdout}");
+    }
 }
 
 #[test]
