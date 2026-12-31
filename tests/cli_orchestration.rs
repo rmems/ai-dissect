@@ -307,6 +307,8 @@ fn strict_rejects_broken_constructors_unsupported_dtypes_and_incomplete_builds()
     let cases: &[(&[u8], &[u8], &str)] = &[
         (b"\x93\x94\x8c\x02f4", b"N\x94\x8c\x02f4", "constructor"),
         (b"\x8c\x02f4", b"\x8c\x02i4", "unsupported dtype"),
+        (b"\x8c\x02f4", b"C\x02f4", "Unicode dtype argument"),
+        (b"R\x94(K\x01", b"R\x94K\x01", "missing ndarray state MARK"),
         (b"b\x89C", b"Nb\x89C", "dtype state"),
         (b"t\x94b.", b"t\x94N.", "ndarray"),
         (b"t\x94b.", b"N\x94b.", "ndarray"),
@@ -320,6 +322,92 @@ fn strict_rejects_broken_constructors_unsupported_dtypes_and_incomplete_builds()
         assert!(stderr.contains(reason), "{stderr}");
         assert!(!String::from_utf8_lossy(&output.stdout).contains("(2, 4)"));
     }
+}
+
+#[test]
+fn strict_accepts_arrays_sharing_a_built_dtype() {
+    let first = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let mut second = first.clone();
+    replace_fixture_bytes(&mut second, b"K\x02K\x04\x86", b"K\x04K\x02\x86");
+    let start = second.windows(2).position(|w| w == b"h\x03").unwrap();
+    let end = second.windows(3).position(|w| w == b"b\x89C").unwrap();
+    // Memo slot 15 was written after the first dtype's REDUCE and before its BUILD.
+    for reference in [&b"h\x0f"[..], b"j\x0f\x00\x00\x00"] {
+        let mut reused = second.clone();
+        reused.splice(start..end + 1, reference.iter().copied());
+        let output = strict_fixture(&pack_two_fixture_tensors(&first, &reused));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            stdout.contains("(2, 4)") && stdout.contains("(4, 2)"),
+            "{stdout}"
+        );
+    }
+}
+
+#[test]
+fn strict_accepts_standalone_dtype_and_unrelated_reduction() {
+    let fixture = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let body = &fixture[11..fixture.len() - 1];
+    let dtype_start = body.windows(4).position(|w| w == b"\x8c\x02f4").unwrap();
+    let dtype_end = body.windows(3).position(|w| w == b"b\x89C").unwrap();
+    let mut with_metadata = body.to_vec();
+    with_metadata.extend_from_slice(b"}\x8c\x0fpreferred_dtypeh\x0c");
+    let mut dtype = body[dtype_start..=dtype_end].to_vec();
+    replace_fixture_bytes(&mut dtype, b"\x8c\x02f4", b"\x8c\x02i1");
+    replace_fixture_bytes(&mut dtype, b"\x8c\x01<", b"\x8c\x01|");
+    with_metadata.extend_from_slice(&dtype);
+    with_metadata.extend_from_slice(b"s\x86.");
+    let standalone = strict_fixture(&framed_pickle(&[&with_metadata]));
+    assert!(
+        standalone.status.success(),
+        "{}",
+        String::from_utf8_lossy(&standalone.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&standalone.stdout)
+            .matches("(2, 4)")
+            .count(),
+        1
+    );
+
+    let unrelated = b"cbuiltins\nslice\n\x8c\x02f4\x89\x88\x87R\x86.";
+    let output = strict_fixture(&framed_pickle(&[body, unrelated]));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout)
+            .matches("(2, 4)")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn strict_does_not_report_a_popped_shape() {
+    let first = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let mut second = first.clone();
+    replace_fixture_bytes(
+        &mut second,
+        b"K\x02K\x04\x86\x94h\x03\x8c\x05dtype\x94\x93\x94",
+        b"K\x04K\x02\x86\x940h\x0ah\x0c",
+    );
+    let output = strict_fixture(&pack_two_fixture_tensors(&first, &second));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("(4, 2)"), "{stdout}");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout.matches("(2, 4)").count(), 2, "{stdout}");
 }
 
 #[test]

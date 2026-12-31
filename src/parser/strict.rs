@@ -8,7 +8,7 @@ mod opcodes;
 
 use anyhow::{Result, bail, ensure};
 
-use self::metadata::Metadata;
+use self::metadata::{ArrayShape, Field, Metadata, Symbol};
 use self::opcodes::Instruction;
 use super::{
     AnchorSource, DtypeAnchor, DtypeAnchorScan, OP_BINBYTES, OP_BINBYTES8, OP_BINGET, OP_BININT,
@@ -23,77 +23,171 @@ pub(super) fn scan_dtype_anchors(bytes: &[u8], scan: &mut DtypeAnchorScan) -> Re
         scan.skipped
             .push(pending.failure("incomplete ndarray state"));
     }
+    if let Some(dtype) = scanner.dtype.filter(|dtype| dtype.array.is_some()) {
+        skip(scan, dtype.pos, "incomplete dtype state");
+    }
     Ok(())
 }
 
 #[derive(Default)]
 struct Scanner {
     metadata: Metadata,
+    dtype: Option<PendingDtype>,
     pending: Option<PendingTensor>,
-    // A bare "f4" or "i1" can be metadata. If the constructor was damaged,
-    // require the independent dtype postamble before reporting an error.
-    candidate: Option<(usize, usize)>,
 }
 
 impl Scanner {
     fn visit(&mut self, op: Instruction<'_>, scan: &mut DtypeAnchorScan) {
-        if self.metadata.store(op) {
+        if let Some(slot) = self.metadata.store(op) {
+            if let Some(dtype) = &mut self.dtype {
+                dtype.memoize(slot);
+            }
             return;
         }
-        self.check_candidate(op, scan);
+        let symbol = self.metadata.symbol(op);
+        let built_dtype = self.step(op, symbol, scan);
+        self.metadata.observe(op, symbol);
+        if let Some(dtype) = built_dtype {
+            self.metadata.record_dtype(dtype.dtype, &dtype.memo_slots);
+            self.start_tensor(dtype.pos, dtype.dtype, dtype.array, scan);
+        }
+    }
+
+    fn step(
+        &mut self,
+        op: Instruction<'_>,
+        symbol: Symbol,
+        scan: &mut DtypeAnchorScan,
+    ) -> Option<PendingDtype> {
         if let Some(mut pending) = self.pending.take() {
             match pending.advance(op) {
                 Ok(Some(anchor)) => scan.anchors.push(anchor),
                 Ok(None) => self.pending = Some(pending),
                 Err(err) => scan.skipped.push(pending.failure(&err.to_string())),
             }
-        } else if matches!(op.code, OP_SHORT_BINUNICODE | b'X' | 0x8d) {
-            self.start_candidate(op, scan);
+        } else if let Some(dtype) = self.dtype.take() {
+            return self.advance_dtype(op, dtype, scan);
+        } else {
+            self.start_dtype(op, symbol, scan);
         }
-        self.metadata.observe(op);
+        None
     }
 
-    fn start_candidate(&mut self, op: Instruction<'_>, scan: &mut DtypeAnchorScan) {
+    fn advance_dtype(
+        &mut self,
+        op: Instruction<'_>,
+        mut dtype: PendingDtype,
+        scan: &mut DtypeAnchorScan,
+    ) -> Option<PendingDtype> {
+        match dtype.advance(op.code) {
+            Ok(false) => self.dtype = Some(dtype),
+            Ok(true) => return Some(dtype),
+            Err(error) if dtype.array.is_some() => skip(scan, dtype.pos, &error.to_string()),
+            Err(_) => {}
+        }
+        None
+    }
+
+    fn start_dtype(&mut self, op: Instruction<'_>, symbol: Symbol, scan: &mut DtypeAnchorScan) {
+        let field = self.metadata.array.as_ref().map(|array| array.field);
+        if let (Some(Field::Shape), Symbol::Dtype(dtype)) = (field, symbol) {
+            let array = self.metadata.array.take();
+            self.start_tensor(op.pos, dtype, array, scan);
+            return;
+        }
+        if field == Some(Field::DamagedConstructor) && is_dtype_name(op.code) {
+            skip(scan, op.pos, "invalid dtype constructor");
+        } else if self.metadata.has_constructor() {
+            self.read_dtype_argument(op, scan);
+        }
+    }
+
+    fn read_dtype_argument(&mut self, op: Instruction<'_>, scan: &mut DtypeAnchorScan) {
+        let array = self
+            .metadata
+            .array
+            .take()
+            .filter(|array| array.field == Field::Constructor);
+        if is_dtype_name(op.code) {
+            self.dtype = Some(PendingDtype::new(op, array));
+        } else if array.is_some() {
+            skip(scan, op.pos, "expected a Unicode dtype argument");
+        }
+    }
+
+    fn start_tensor(
+        &mut self,
+        pos: usize,
+        dtype: Option<TensorDType>,
+        array: Option<ArrayShape>,
+        scan: &mut DtypeAnchorScan,
+    ) {
+        if let Some(array) = array {
+            match PendingTensor::new(pos, dtype, array) {
+                Ok(tensor) => self.pending = Some(tensor),
+                Err(error) => skip(scan, pos, &error.to_string()),
+            }
+        }
+    }
+}
+
+fn is_dtype_name(code: u8) -> bool {
+    matches!(code, OP_SHORT_BINUNICODE | b'X' | 0x8d)
+}
+
+fn skip(scan: &mut DtypeAnchorScan, pos: usize, error: &str) {
+    scan.skipped.push(SkippedAnchor {
+        byte_offset: pos as u64,
+        error: error.to_owned(),
+    });
+}
+
+const POSTAMBLE: &[u8] = &[OP_NEWFALSE, OP_NEWTRUE, OP_TUPLE3, b'R'];
+
+struct PendingDtype {
+    pos: usize,
+    dtype: Option<TensorDType>,
+    array: Option<ArrayShape>,
+    index: usize,
+    memo_slots: Vec<usize>,
+}
+
+impl PendingDtype {
+    fn new(op: Instruction<'_>, array: Option<ArrayShape>) -> Self {
         let dtype = match op.data {
             b"f4" => Some(TensorDType::F32),
             b"i1" => Some(TensorDType::I8),
             _ => None,
         };
-        if !self.metadata.has_constructor() {
-            self.candidate = dtype.map(|_| (op.pos, 0));
-            return;
-        }
-        match PendingTensor::new(op.pos, dtype, &mut self.metadata) {
-            Ok(tensor) => self.pending = Some(tensor),
-            Err(error) => scan.skipped.push(SkippedAnchor {
-                byte_offset: op.pos as u64,
-                error: error.to_string(),
-            }),
+        Self {
+            pos: op.pos,
+            dtype,
+            array,
+            index: 0,
+            memo_slots: Vec::new(),
         }
     }
 
-    fn check_candidate(&mut self, op: Instruction<'_>, scan: &mut DtypeAnchorScan) {
-        let Some((pos, index)) = self.candidate.take() else {
-            return;
+    fn memoize(&mut self, slot: usize) {
+        // MEMOIZE immediately after REDUCE stores the object before BUILD.
+        if self.index == POSTAMBLE.len() {
+            self.memo_slots.push(slot);
+        }
+    }
+
+    fn advance(&mut self, code: u8) -> Result<bool> {
+        let Some(&expected) = POSTAMBLE.get(self.index) else {
+            let complete = dtype_tuple_complete(self.index - POSTAMBLE.len(), code)?;
+            self.index += 1;
+            return Ok(complete);
         };
-        if op.code != POSTAMBLE[index] {
-            return;
-        }
-        if index + 1 == POSTAMBLE.len() {
-            scan.skipped.push(SkippedAnchor {
-                byte_offset: pos as u64,
-                error: "invalid dtype constructor".into(),
-            });
-        } else {
-            self.candidate = Some((pos, index + 1));
-        }
+        ensure!(code == expected, "malformed dtype postamble");
+        self.index += 1;
+        Ok(false)
     }
 }
 
-const POSTAMBLE: &[u8] = &[OP_NEWFALSE, OP_NEWTRUE, OP_TUPLE3, b'R'];
-
 enum State {
-    Dtype(usize),
     FortranFlag,
     Payload,
     ArrayTuple { offset: u64, nbytes: u64 },
@@ -108,8 +202,8 @@ struct PendingTensor {
 }
 
 impl PendingTensor {
-    fn new(tag_pos: usize, dtype: Option<TensorDType>, metadata: &mut Metadata) -> Result<Self> {
-        let shape = metadata.take_shape()?;
+    fn new(tag_pos: usize, dtype: Option<TensorDType>, array: ArrayShape) -> Result<Self> {
+        let shape = array.validated()?;
         let Some(dtype) = dtype else {
             bail!("unsupported dtype in ndarray state")
         };
@@ -117,7 +211,7 @@ impl PendingTensor {
             tag_pos,
             dtype,
             shape,
-            state: State::Dtype(0),
+            state: State::FortranFlag,
         })
     }
 
@@ -130,7 +224,6 @@ impl PendingTensor {
 
     fn advance(&mut self, op: Instruction<'_>) -> Result<Option<DtypeAnchor>> {
         self.state = match self.state {
-            State::Dtype(i) => dtype_state(i, op.code)?,
             State::FortranFlag => {
                 ensure!(
                     matches!(op.code, OP_NEWTRUE | OP_NEWFALSE),
@@ -173,15 +266,6 @@ fn payload(op: Instruction<'_>) -> Result<State> {
         offset: (op.end - op.data.len()) as u64,
         nbytes: op.data.len() as u64,
     })
-}
-
-fn dtype_state(index: usize, code: u8) -> Result<State> {
-    if let Some(&expected) = POSTAMBLE.get(index) {
-        ensure!(code == expected, "malformed dtype postamble");
-    } else if dtype_tuple_complete(index - POSTAMBLE.len(), code)? {
-        return Ok(State::FortranFlag);
-    }
-    Ok(State::Dtype(index + 1))
 }
 
 // Primitive NumPy dtype state: (version, byte order, subarray, names,
