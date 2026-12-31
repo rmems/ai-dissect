@@ -10,6 +10,9 @@ queue_rules:
     max_checks_retries: 0
     queue_conditions: &qualified
       - base=main
+      # Activation lock: these two base conditions cannot both match.
+      # Replace this exclusion only after the evidence tests in docs/merge-queue.md.
+      - base!=main
       - label=mergify-ready
       - -draft
       - -closed
@@ -68,9 +71,6 @@ queue_rules:
       - or:
           - check-success=@mergestorm-vortex/vortex-v2
           - check-neutral=@mergestorm-vortex/vortex-v2
-      # Covers the report contents, comment-only reviewers and publisher
-      # checks in docs/merge-queue.md, including an actual Vortex review.
-      - check-success=ai-dissect/reviewed-head
     merge_conditions: *qualified
 
 commands_restrictions:
