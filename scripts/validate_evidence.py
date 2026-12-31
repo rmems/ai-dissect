@@ -46,7 +46,7 @@ def digest(data):
 
 
 def fields(obj, names, label):
-    require(type(obj) is dict and set(obj) == set(names.split()), f"invalid {label} fields")
+    require(isinstance(obj, dict) and set(obj) == set(names.split()), f"invalid {label} fields")
 
 
 def replay_binary():
@@ -86,6 +86,24 @@ def replay(shard):
     return report
 
 
+def is_nonnegative_int(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def prediction_outcome(metric, prediction, observed):
+    if prediction is None:
+        return "inconclusive"
+
+    require(isinstance(prediction, type(observed)), f"invalid prediction for {metric}")
+    if metric == "shape":
+        require(all(is_nonnegative_int(n) for n in prediction), "invalid shape prediction")
+    elif metric == "role":
+        require(prediction.strip(), "empty role prediction")
+    elif metric == "fp16_payload_bytes":
+        require(is_nonnegative_int(prediction), "invalid byte prediction")
+    return "positive" if observed == prediction else "negative"
+
+
 def check_claims(claims, tensor, payload, reference):
     # Each supported metric has exactly one evidence class. No runtime producer exists.
     facts = {
@@ -93,7 +111,7 @@ def check_claims(claims, tensor, payload, reference):
         "role": ("inferred", tensor["kind"]["kind"]),
         "fp16_payload_bytes": ("simulated", len(payload) // 4 * 2),
     }
-    require(type(claims) is dict and claims, "missing claims")
+    require(isinstance(claims, dict) and claims, "missing claims")
     # Run the required control even for records that only claim structural results.
     require(len(payload) == struct.calcsize("<8f"), "invalid known-answer payload size")
     parity = list(struct.unpack("<8f", payload)) == reference["values"]
@@ -109,19 +127,7 @@ def check_claims(claims, tensor, payload, reference):
             kind, observed = facts[metric]
         require(claim["class"] == kind, f"unsupported evidence class for {metric}")
         require(canonical(claim["observed"]) == canonical(observed), f"{metric} mismatch")
-        prediction = claim["prediction"]
-        if prediction is None:
-            outcome = "inconclusive"
-        else:
-            require(type(prediction) is type(observed), f"invalid prediction for {metric}")
-            if metric == "shape":
-                require(all(type(n) is int and n >= 0 for n in prediction),
-                        "invalid shape prediction")
-            if metric == "role":
-                require(prediction.strip(), "empty role prediction")
-            if metric == "fp16_payload_bytes":
-                require(prediction >= 0, "invalid byte prediction")
-            outcome = "positive" if observed == prediction else "negative"
+        outcome = prediction_outcome(metric, claim["prediction"], observed)
         require(claim["outcome"] == outcome, f"inconsistent {metric} outcome")
 
 
@@ -132,7 +138,7 @@ def check_inputs(record, shard, sidecar):
     require(canonical(record["schema_version"]) == b"1", "unsupported evidence schema")
     for key in ("hypothesis_id", "run_id", "runtime", "hardware", "contributor", "limitations"):
         value = record[key]
-        require(type(value) is str and value.strip(), f"missing {key}")
+        require(isinstance(value, str) and value.strip(), f"missing {key}")
     require(record["code_revision"] == "9ec0de193f40c69712440dcc63e9fb9aac184ae8",
             "wrong baseline code revision")
     require(record["command"] == COMMAND and record["deterministic"] is True,

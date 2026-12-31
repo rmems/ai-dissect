@@ -98,11 +98,11 @@ class EvidenceTests(unittest.TestCase):
                         self.validate(record, self.shard, self.sidecar, self.report)
 
     def test_fp16_byte_predictions(self):
-        for count in (0, -1, False):
+        for count, valid in ((0, True), (-1, False), (False, False)):
             with self.subTest(count=count):
                 record = copy.deepcopy(self.record)
                 record["claims"]["fp16_payload_bytes"].update(prediction=count, outcome="negative")
-                if type(count) is int and count == 0:
+                if valid:
                     self.validate(record, self.shard, self.sidecar, self.report)
                 else:
                     with self.assertRaisesRegex(ValueError, "invalid .*prediction"):
