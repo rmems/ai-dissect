@@ -30,7 +30,10 @@ def unique_object(items):
 
 
 def load(data):
-    return json.loads(data, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+    try:
+        return json.loads(data, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+    except RecursionError as error:
+        raise ValueError("excessive JSON nesting") from error
 
 
 def invalid_constant(_):
@@ -38,7 +41,10 @@ def invalid_constant(_):
 
 
 def canonical(value):
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    try:
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    except RecursionError as error:
+        raise ValueError("excessive JSON nesting") from error
 
 
 def digest(data):

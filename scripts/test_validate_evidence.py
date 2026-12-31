@@ -1,6 +1,7 @@
 """CPU contract tests. Run python3 -B scripts/test_validate_evidence.py from the repository root."""
 
 import copy
+import json
 import os
 import sys
 import tempfile
@@ -126,6 +127,25 @@ class EvidenceTests(unittest.TestCase):
             evidence.check_claims(claims, tensor, payload, reference)
         claims["numeric_parity"].update(observed=False, outcome="negative")
         evidence.check_claims(claims, tensor, payload, reference)
+
+
+class JsonDiagnosticTests(unittest.TestCase):
+    # Exercise the recursive codecs even on Python builds with iterative accelerators.
+    def test_deep_record_is_rejected_without_replay(self):
+        depth = sys.getrecursionlimit() + 1
+        with patch.object(json.scanner, "make_scanner", json.scanner.py_make_scanner):
+            self.assertEqual(evidence.load(b'{"shape":[2,4]}'), {"shape": [2, 4]})
+            with self.assertRaisesRegex(ValueError, "excessive JSON nesting"):
+                evidence.load(b"[" * depth + b"0" + b"]" * depth)
+
+    def test_canonicalization_reports_excessive_nesting(self):
+        value = 0
+        for _ in range(sys.getrecursionlimit() + 1):
+            value = [value]
+        with patch.object(json.encoder, "c_make_encoder", None):
+            self.assertEqual(evidence.canonical({"shape": [2, 4]}), b'{"shape":[2,4]}')
+            with self.assertRaisesRegex(ValueError, "excessive JSON nesting"):
+                evidence.canonical(value)
 
 
 class ReplayDiagnosticTests(unittest.TestCase):
