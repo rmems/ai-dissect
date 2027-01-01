@@ -23,6 +23,11 @@ pub(super) fn scan_dtype_anchors(bytes: &[u8], scan: &mut DtypeAnchorScan) -> Re
     if let Some(pending) = scanner.pending {
         scan.skipped
             .push(pending.failure("incomplete ndarray state"));
+        scanner.metadata.finish_ndarray_state();
+    } else if scan.skipped.is_empty()
+        && let Some(pos) = scanner.metadata.awaiting_ndarray_state()
+    {
+        skip(scan, pos, "incomplete ndarray state");
     }
     if let Some(dtype) = scanner.dtype.filter(|dtype| dtype.array.is_some()) {
         skip(scan, dtype.pos, "incomplete dtype state");
@@ -76,9 +81,15 @@ impl Scanner {
     ) -> Option<PendingDtype> {
         if let Some(mut pending) = self.pending.take() {
             match pending.advance(op, symbol) {
-                Ok(Some(anchor)) => scan.anchors.push(anchor),
+                Ok(Some(anchor)) => {
+                    self.metadata.finish_ndarray_state();
+                    scan.anchors.push(anchor);
+                }
                 Ok(None) => self.pending = Some(pending),
-                Err(err) => scan.skipped.push(pending.failure(&err.to_string())),
+                Err(err) => {
+                    self.metadata.finish_ndarray_state();
+                    scan.skipped.push(pending.failure(&err.to_string()));
+                }
             }
         } else if let Some(dtype) = self.dtype.take() {
             return self.advance_dtype(op, symbol, dtype, scan);
@@ -218,7 +229,12 @@ impl PendingDtype {
             self.index += 1;
             return Ok(complete);
         };
-        ensure!(op.code == expected, "malformed dtype postamble");
+        let matched = match self.index {
+            0 => matches!(symbol, Symbol::Boolean(false)),
+            1 => matches!(symbol, Symbol::Boolean(true)),
+            _ => op.code == expected,
+        };
+        ensure!(matched, "malformed dtype postamble");
         self.index += 1;
         Ok(false)
     }
@@ -274,7 +290,10 @@ impl PendingTensor {
     fn advance(&mut self, op: Instruction<'_>, symbol: Symbol) -> Result<Option<DtypeAnchor>> {
         self.state = match self.state {
             State::FortranFlag => {
-                ensure!(symbol == Symbol::Boolean, "missing ndarray fortran flag");
+                ensure!(
+                    matches!(symbol, Symbol::Boolean(_)),
+                    "missing ndarray fortran flag"
+                );
                 State::Payload
             }
             State::Payload => match symbol {
@@ -312,7 +331,10 @@ fn dtype_tuple_complete(index: usize, code: u8) -> Result<bool> {
     let valid = match index {
         0 => code == OP_MARK,
         1 => true, // The caller checks the resolved version.
-        6..=8 => matches!(code, OP_BININT | OP_BININT1 | OP_BININT2),
+        6..=8 => matches!(
+            code,
+            OP_BININT | OP_BININT1 | OP_BININT2 | b'I' | b'L' | 0x8a | 0x8b
+        ),
         // The caller validates the resolved operand, including memo lookups.
         2 => true,
         3..=5 => code == b'N',

@@ -28,7 +28,7 @@ pub(super) enum Symbol {
         type_code: bool,
     },
     ReconstructArgs,
-    Boolean,
+    Boolean(bool),
     Integer(i64),
     Constructor,
     Dtype(Dtype),
@@ -134,6 +134,7 @@ pub(super) struct Metadata {
     tuple_value: Option<Rc<[i64]>>,
     prefix: ShapePrefix,
     pub array: Option<ArrayShape>,
+    awaiting_state: Option<usize>,
 }
 
 impl Metadata {
@@ -188,6 +189,9 @@ impl Metadata {
         let reconstructed = op.code == b'R'
             && matches!(self.operands.as_slice(), [.., (Symbol::Reconstruct, _), _]);
         let malformed = reconstructed && self.current != Symbol::ReconstructArgs;
+        if reconstructed && !malformed {
+            self.awaiting_state = Some(op.pos);
+        }
         self.current = symbol;
         self.tuple_value = self.tuple_value(op.code, slot);
         let abandoned = self.advance_array(op, symbol);
@@ -289,7 +293,8 @@ impl Metadata {
         }
         Ok(match op.code {
             0x8c | b'X' | 0x8d => string_symbol(op.data),
-            OP_NEWTRUE | OP_NEWFALSE => Symbol::Boolean,
+            OP_NEWTRUE => Symbol::Boolean(true),
+            OP_NEWFALSE => Symbol::Boolean(false),
             OP_STACK_GLOBAL => match self.operands.as_slice() {
                 [.., (module, _), (name, _)] => global_symbol([*module, *name]),
                 _ => Symbol::Other,
@@ -388,6 +393,14 @@ impl Metadata {
     pub fn has_constructor(&self) -> bool {
         self.current == Symbol::Constructor
     }
+
+    pub fn finish_ndarray_state(&mut self) {
+        self.awaiting_state = None;
+    }
+
+    pub fn awaiting_ndarray_state(&self) -> Option<usize> {
+        self.awaiting_state
+    }
 }
 
 fn direct_global_symbol(data: &[u8]) -> Symbol {
@@ -444,7 +457,10 @@ fn string_symbol(data: &[u8]) -> Symbol {
 }
 
 fn is_integer_operand(code: u8) -> bool {
-    matches!(code, OP_BININT | OP_BININT1 | OP_BININT2 | 0x8a | 0x8b)
+    matches!(
+        code,
+        OP_BININT | OP_BININT1 | OP_BININT2 | b'I' | b'L' | 0x8a | 0x8b
+    )
 }
 
 fn is_noninteger_literal(code: u8) -> bool {
@@ -461,6 +477,11 @@ fn integer(op: Instruction<'_>) -> Option<i64> {
         OP_BININT1 => Some(i64::from(op.data[0])),
         OP_BININT2 => Some(i64::from(u16::from_le_bytes(op.data.try_into().unwrap()))),
         OP_BININT => Some(i64::from(i32::from_le_bytes(op.data.try_into().unwrap()))),
+        b'I' | b'L' => std::str::from_utf8(op.data)
+            .ok()?
+            .trim_end()
+            .parse::<i64>()
+            .ok(),
         0x8a | 0x8b => long_dimension(op.data),
         _ => None,
     }

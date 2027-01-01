@@ -1310,6 +1310,70 @@ fn dissect_preserves_empty_selection_and_missing_prefix_in_both_modes() {
 }
 
 #[test]
+fn strict_accepts_memoized_dtype_constructor_flags() {
+    let valid = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let mut first = valid.clone();
+    // Memoize the constructor's False in slot 251.
+    replace_fixture_bytes(
+        &mut first,
+        b"\x8c\x02f4\x94\x89",
+        b"\x8c\x02f4\x94\x89q\xfb",
+    );
+    let mut second = valid;
+    replace_fixture_bytes(&mut second, b"\x8c\x02f4\x94\x89", b"\x8c\x02f4\x94h\xfb");
+    let output = strict_fixture(&pack_two_fixture_tensors(&first, &second));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout.matches("(2, 4)").count(), 2, "{stdout}");
+}
+
+#[test]
+fn strict_rejects_a_reconstructed_ndarray_without_state() {
+    let valid = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let mut body = valid[11..valid.len() - 1].to_vec();
+    let end = body
+        .windows(2)
+        .position(|window| window == b"R\x94")
+        .expect("reconstruct REDUCE")
+        + 2;
+    body.truncate(end);
+    body.push(b'.');
+    let output = strict_fixture(&framed_pickle(&[&body]));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("incomplete ndarray state"), "{stderr}");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("(2, 4)"));
+}
+
+#[test]
+fn strict_accepts_textual_integer_metadata_operands() {
+    let valid = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let mut body = valid[11..].to_vec();
+    replace_fixture_bytes(&mut body, b"K\x02K\x04\x86", b"I2\nI4\n\x86");
+    let output = strict_fixture(&framed_pickle(&[&body]));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("(2, 4)"));
+
+    let mut body = valid[11..].to_vec();
+    replace_fixture_bytes(&mut body, b"R\x94(K\x01", b"R\x94(I1\n");
+    let output = strict_fixture(&framed_pickle(&[&body]));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("(2, 4)"));
+}
+
+#[test]
 fn planning_commands_fail_closed_against_hex_fixture() {
     let ckpt = write_hex_checkpoint("cli-orch-plan");
     let ckpt_s = utf8(&ckpt);
