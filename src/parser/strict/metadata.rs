@@ -10,7 +10,7 @@ use anyhow::{Result, ensure};
 use super::opcodes::{Instruction, MemoOp};
 use crate::parser::{
     OP_BINGET, OP_BININT, OP_BININT1, OP_BININT2, OP_EMPTY_TUPLE, OP_LONG_BINGET, OP_MARK,
-    OP_STACK_GLOBAL, OP_TUPLE, OP_TUPLE1, OP_TUPLE3, TensorDType,
+    OP_NEWFALSE, OP_NEWTRUE, OP_STACK_GLOBAL, OP_TUPLE, OP_TUPLE1, OP_TUPLE3, TensorDType,
 };
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -28,6 +28,7 @@ pub(super) enum Symbol {
         type_code: bool,
     },
     ReconstructArgs,
+    Boolean,
     Integer(i64),
     Constructor,
     Dtype(Dtype),
@@ -288,6 +289,7 @@ impl Metadata {
         }
         Ok(match op.code {
             0x8c | b'X' | 0x8d => string_symbol(op.data),
+            OP_NEWTRUE | OP_NEWFALSE => Symbol::Boolean,
             OP_STACK_GLOBAL => match self.operands.as_slice() {
                 [.., (module, _), (name, _)] => global_symbol([*module, *name]),
                 _ => Symbol::Other,

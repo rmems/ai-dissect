@@ -274,10 +274,7 @@ impl PendingTensor {
     fn advance(&mut self, op: Instruction<'_>, symbol: Symbol) -> Result<Option<DtypeAnchor>> {
         self.state = match self.state {
             State::FortranFlag => {
-                ensure!(
-                    matches!(op.code, OP_NEWTRUE | OP_NEWFALSE),
-                    "missing ndarray fortran flag"
-                );
+                ensure!(symbol == Symbol::Boolean, "missing ndarray fortran flag");
                 State::Payload
             }
             State::Payload => match symbol {

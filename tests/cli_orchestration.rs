@@ -1066,6 +1066,82 @@ fn dissect_strict_does_not_borrow_the_next_arrays_payload() {
 }
 
 #[test]
+fn strict_resolves_memoized_fortran_flags() {
+    let fixture = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    for read in [b"h\xfa".as_slice(), b"j\xfb\0\0\0", b"g250\n", b"h\x03"] {
+        let mut body = fixture[11..].to_vec();
+        // Save the dtype constructor's False and True in slots 250 and 251.
+        replace_fixture_bytes(&mut body, b"\x89\x88\x87", b"\x89q\xfa\x88q\xfb\x87");
+        replace_fixture_bytes(
+            &mut body,
+            b"b\x89C",
+            &[b"b".as_slice(), read, b"C"].concat(),
+        );
+        let output = strict_fixture(&framed_pickle(&[&body]));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if read == b"h\x03" {
+            // The numpy module name is not a boolean.
+            assert!(
+                !output.status.success() && stderr.contains("missing ndarray fortran flag"),
+                "{stderr}"
+            );
+        } else {
+            assert!(output.status.success(), "{stderr}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("(2, 4)"));
+        }
+    }
+}
+
+#[test]
+fn strict_groups_shared_quantized_payloads_in_array_order() {
+    let fixture = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    // Store scales before weights, both before the wrapper. Neither byte
+    // position reflects where the corresponding ndarray occurs.
+    let mut body = b"(".to_vec();
+    let mut array = fixture[11..fixture.len() - 1].to_vec();
+    let start = array.windows(2).rposition(|w| w == b"C\x20").unwrap();
+    let scales_offset = 11 + body.len() + 2;
+    body.extend_from_slice(&array[start..start + 34]);
+    body.extend_from_slice(b"q\xfaC\x20");
+    let weight_offset = 11 + body.len();
+    body.extend_from_slice(&[0; 32]);
+    body.extend_from_slice(b"q\xfb\x8c\x08__main__\x94\x8c\x13QuantizedWeight8bit\x94\x93)\x81}(");
+    // Four additional memo entries precede the fixture's numpy module.
+    replace_fixture_bytes(&mut array, b"h\x03\x8c\x05dtype", b"h\x07\x8c\x05dtype");
+    array.splice(start..start + 34, *b"h\xfa");
+    let mut weight = array.clone();
+    replace_fixture_bytes(&mut weight, b"h\xfa", b"h\xfb");
+    replace_fixture_bytes(&mut weight, b"\x8c\x02f4", b"\x8c\x02i1");
+    replace_fixture_bytes(&mut weight, b"\x8c\x01<", b"\x8c\x01|");
+    replace_fixture_bytes(&mut weight, b"K\x02K\x04\x86", b"K\x08K\x04\x86");
+    body.extend_from_slice(b"\x8c\x06weight");
+    body.extend(weight);
+    body.extend_from_slice(b"\x8c\x06scales");
+    body.extend(array);
+    body.extend_from_slice(b"ubt.");
+    let output = strict_fixture(&framed_pickle(&[&body]));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let rows: Vec<_> = stdout
+        .lines()
+        .filter(|line| line.contains("quant."))
+        .collect();
+    assert_eq!(rows.len(), 2, "{stdout}");
+    assert!(
+        rows[0].contains("quant.weight") && rows[0].contains(&format!("{weight_offset:#x}")),
+        "{stdout}"
+    );
+    assert!(
+        rows[1].contains("quant.scales") && rows[1].contains(&format!("{scales_offset:#x}")),
+        "{stdout}"
+    );
+}
+
+#[test]
 fn strict_reuses_payload_bytes_without_scanning_values_as_dtypes() {
     let mut first = decode_hex_fixture(PARSER_HEX_FIXTURE);
     let start = first.windows(2).rposition(|w| w == b"C\x20").unwrap();
