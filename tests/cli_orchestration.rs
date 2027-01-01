@@ -156,7 +156,9 @@ fn dissect_warns_by_default_and_fails_in_strict_mode_for_mixed_shards() {
     assert!(!strict.status.success(), "{stderr}");
     assert!(
         stderr.lines().any(|line| {
-            line.contains("selected=2, parsed=1, failed=1") && line.contains("tensor0001.pkl")
+            line.contains("selected=2, parsed=1, failed=1")
+                && line.contains("tensor0001.pkl")
+                && line.contains("not a pickle protocol 4 stream")
         }),
         "{stderr}"
     );
@@ -1052,6 +1054,75 @@ fn dissect_strict_does_not_borrow_the_next_arrays_payload() {
     let stdout = String::from_utf8_lossy(&strict.stdout);
     assert_eq!(stdout.matches("(2, 4)").count(), 1, "{stdout}");
     assert!(!stdout.contains("(4, 2)"), "{stdout}");
+}
+
+#[test]
+fn strict_reuses_payload_bytes_without_scanning_values_as_dtypes() {
+    let mut first = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let start = first.windows(2).rposition(|w| w == b"C\x20").unwrap();
+    first[start + 2..start + 6].copy_from_slice(b"\x8c\x02i1");
+    let mut second = first.clone();
+    first.splice(start + 34..start + 34, *b"q\xfa");
+    for read in [b"h\xfa".as_slice(), b"j\xfa\0\0\0", b"g250\n"] {
+        let mut reused = second.clone();
+        reused.splice(start..start + 34, read.iter().copied());
+        let output = strict_fixture(&pack_two_fixture_tensors(&first, &reused));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(stdout.matches("(2, 4)").count(), 2, "{stdout}");
+        // The outer MARK adds one byte before the two-byte SHORT_BINBYTES header.
+        let offset = format!("{:#x}", start + 3);
+        assert_eq!(stdout.matches(&offset).count(), 2, "{stdout}");
+    }
+    // A memoized Unicode dtype string is not a byte payload.
+    second.splice(start..start + 34, *b"h\x0d");
+    let output = strict_fixture(&pack_two_fixture_tensors(&first, &second));
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("missing ndarray payload"));
+}
+
+#[test]
+fn strict_reports_incomplete_shape_and_malformed_placeholder() {
+    let valid = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    for (needle, replacement, reason) in [
+        (
+            b"K\x02K\x04\x86".as_slice(),
+            b"h\xfa".as_slice(),
+            "unrecognized ndarray shape operand",
+        ),
+        (b"K\0\x85", b"N\x85", "invalid ndarray reconstruction"),
+    ] {
+        let mut body = valid[11..].to_vec();
+        replace_fixture_bytes(&mut body, b"R\x94(K\x01", b"R\x94(K\x01q\xfa");
+        replace_fixture_bytes(&mut body, needle, replacement);
+        let output = strict_fixture(&framed_pickle(&[&body]));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains(reason),
+            "{reason}: {stderr}"
+        );
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("(2, 4)"));
+    }
+}
+
+#[test]
+fn strict_memoizes_the_operand_restored_by_pop() {
+    let valid = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let mut body = valid[11..].to_vec();
+    replace_fixture_bytes(&mut body, b"R\x94(K\x01", b"R\x94(h\xfa");
+    // The extra memo entry moves the fixture's numpy module from slot 3 to 4.
+    replace_fixture_bytes(&mut body, b"h\x03\x8c\x05dtype", b"h\x04\x8c\x05dtype");
+    let output = strict_fixture(&framed_pickle(&[b"K\x01N0q\xfa0", &body]));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("(2, 4)"));
 }
 
 #[test]

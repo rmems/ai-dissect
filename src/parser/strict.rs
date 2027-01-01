@@ -13,14 +13,13 @@ use anyhow::{Result, bail, ensure};
 use self::metadata::{ArrayShape, Dtype, Field, Metadata, Symbol};
 use self::opcodes::{Instruction, MemoOp};
 use super::{
-    AnchorSource, DtypeAnchor, DtypeAnchorScan, OP_BINBYTES, OP_BINBYTES8, OP_BININT, OP_BININT1,
-    OP_BININT2, OP_MARK, OP_NEWFALSE, OP_NEWTRUE, OP_SHORT_BINBYTES, OP_SHORT_BINUNICODE, OP_TUPLE,
-    OP_TUPLE3, SkippedAnchor, TensorDType,
+    AnchorSource, DtypeAnchor, DtypeAnchorScan, OP_BININT, OP_BININT1, OP_BININT2, OP_MARK,
+    OP_NEWFALSE, OP_NEWTRUE, OP_SHORT_BINUNICODE, OP_TUPLE, OP_TUPLE3, SkippedAnchor, TensorDType,
 };
 
 pub(super) fn scan_dtype_anchors(bytes: &[u8], scan: &mut DtypeAnchorScan) -> Result<()> {
     let mut scanner = Scanner::default();
-    opcodes::walk(bytes, |op| scanner.visit(op, scan))?;
+    opcodes::walk(bytes, |op, depth| scanner.visit(op, depth, scan))?;
     if let Some(pending) = scanner.pending {
         scan.skipped
             .push(pending.failure("incomplete ndarray state"));
@@ -39,7 +38,12 @@ struct Scanner {
 }
 
 impl Scanner {
-    fn visit(&mut self, op: Instruction<'_>, scan: &mut DtypeAnchorScan) -> Result<()> {
+    fn visit(
+        &mut self,
+        op: Instruction<'_>,
+        depth: usize,
+        scan: &mut DtypeAnchorScan,
+    ) -> Result<()> {
         let access = opcodes::memo_op(op)?;
         if let Some(slot) = self.metadata.store(access) {
             if let Some(dtype) = &mut self.dtype {
@@ -51,7 +55,7 @@ impl Scanner {
             Some(MemoOp::Read(slot)) => Some(slot),
             _ => None,
         };
-        let symbol = self.metadata.symbol(op, slot)?;
+        let symbol = self.metadata.symbol(op, depth, slot)?;
         let built_dtype = self.step(op, symbol, scan);
         if let Some(error) = self.metadata.observe(op, symbol, slot) {
             skip(scan, op.pos, error);
@@ -60,6 +64,7 @@ impl Scanner {
             self.metadata.record_dtype(dtype.dtype, dtype.memo_slots);
             self.start_tensor(dtype.pos, dtype.dtype, dtype.array, scan);
         }
+        self.metadata.update_stack(op.code, depth);
         Ok(())
     }
 
@@ -70,7 +75,7 @@ impl Scanner {
         scan: &mut DtypeAnchorScan,
     ) -> Option<PendingDtype> {
         if let Some(mut pending) = self.pending.take() {
-            match pending.advance(op) {
+            match pending.advance(op, symbol) {
                 Ok(Some(anchor)) => scan.anchors.push(anchor),
                 Ok(None) => self.pending = Some(pending),
                 Err(err) => scan.skipped.push(pending.failure(&err.to_string())),
@@ -266,7 +271,7 @@ impl PendingTensor {
         }
     }
 
-    fn advance(&mut self, op: Instruction<'_>) -> Result<Option<DtypeAnchor>> {
+    fn advance(&mut self, op: Instruction<'_>, symbol: Symbol) -> Result<Option<DtypeAnchor>> {
         self.state = match self.state {
             State::FortranFlag => {
                 ensure!(
@@ -275,7 +280,10 @@ impl PendingTensor {
                 );
                 State::Payload
             }
-            State::Payload => payload(op)?,
+            State::Payload => match symbol {
+                Symbol::Bytes { offset, nbytes, .. } => State::ArrayTuple { offset, nbytes },
+                _ => bail!("missing ndarray payload"),
+            },
             State::ArrayTuple { offset, nbytes } => {
                 ensure!(op.code == OP_TUPLE, "incomplete ndarray state tuple");
                 State::ArrayBuild { offset, nbytes }
@@ -299,17 +307,6 @@ impl PendingTensor {
             },
         }
     }
-}
-
-fn payload(op: Instruction<'_>) -> Result<State> {
-    ensure!(
-        matches!(op.code, OP_SHORT_BINBYTES | OP_BINBYTES | OP_BINBYTES8),
-        "missing ndarray payload"
-    );
-    Ok(State::ArrayTuple {
-        offset: (op.end - op.data.len()) as u64,
-        nbytes: op.data.len() as u64,
-    })
 }
 
 // Primitive NumPy dtype state: (version, byte order, subarray, names,

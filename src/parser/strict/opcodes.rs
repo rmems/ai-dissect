@@ -18,7 +18,7 @@ pub(super) struct Instruction<'a> {
 
 pub(super) fn walk(
     bytes: &[u8],
-    mut visit: impl FnMut(Instruction<'_>) -> Result<()>,
+    mut visit: impl FnMut(Instruction<'_>, usize) -> Result<()>,
 ) -> Result<()> {
     let mut cursor = 2; // PROTO and version checked by the caller.
     let mut frame_end = None;
@@ -41,7 +41,7 @@ pub(super) fn walk(
         stack
             .advance(code)
             .with_context(|| format!("pickle stack at {cursor:#x}"))?;
-        visit(op)?;
+        visit(op, stack.values)?;
         cursor = op.end;
     }
     bail!("truncated pickle stream: missing STOP")

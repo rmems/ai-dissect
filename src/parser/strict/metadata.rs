@@ -22,7 +22,11 @@ pub(super) enum Symbol {
     Reconstruct,
     NdarrayName,
     Ndarray,
-    ReconstructTypeCode,
+    Bytes {
+        offset: u64,
+        nbytes: u64,
+        type_code: bool,
+    },
     ReconstructArgs,
     Integer(i64),
     Constructor,
@@ -117,12 +121,14 @@ impl ArrayShape {
     }
 }
 
+type Operand = (Symbol, Option<Rc<[i64]>>);
+
 #[derive(Default)]
 pub(super) struct Metadata {
     memo: HashMap<usize, Symbol>,
     memoized_shapes: HashMap<usize, Rc<[i64]>>,
-    recent: [Symbol; 2],
-    reconstruction: Reconstruction,
+    current: Symbol,
+    operands: Vec<Operand>,
     dimensions: Vec<Option<i64>>,
     tuple_value: Option<Rc<[i64]>>,
     prefix: ShapePrefix,
@@ -130,13 +136,29 @@ pub(super) struct Metadata {
 }
 
 impl Metadata {
+    // The opcode walker already validated the stack effect. Keep only metadata,
+    // so POP, POP_MARK and DUP can expose an earlier operand to a memo write.
+    pub fn update_stack(&mut self, code: u8, depth: usize) {
+        match code {
+            OP_MARK => return,
+            b'0' | b'1' => self.operands.truncate(depth),
+            b'2' => self.operands.push(self.operands.last().unwrap().clone()),
+            _ => {
+                self.operands.truncate(depth - 1);
+                self.operands.push((self.current, self.tuple_value.clone()));
+                return;
+            }
+        }
+        (self.current, self.tuple_value) = self.operands.last().cloned().unwrap_or_default();
+    }
+
     pub fn store(&mut self, access: Option<MemoOp>) -> Option<usize> {
         let slot = match access? {
             MemoOp::Memorize => self.memo.len(),
             MemoOp::Write(slot) => slot,
             MemoOp::Read(_) => return None,
         };
-        self.memo.insert(slot, self.recent[1]);
+        self.memo.insert(slot, self.current);
         if let Some(dims) = &self.tuple_value {
             self.memoized_shapes.insert(slot, Rc::clone(dims));
         } else {
@@ -147,7 +169,7 @@ impl Metadata {
 
     pub fn record_dtype(&mut self, dtype: Dtype, slots: impl IntoIterator<Item = usize>) {
         let symbol = Symbol::Dtype(dtype);
-        self.recent[1] = symbol;
+        self.current = symbol;
         for slot in slots {
             self.memo.insert(slot, symbol);
         }
@@ -159,30 +181,40 @@ impl Metadata {
         symbol: Symbol,
         slot: Option<usize>,
     ) -> Option<&'static str> {
-        let error = self.state_version_error(op.code, symbol);
-        self.recent = [self.recent[1], symbol];
+        let error = self.state_error(op.code, symbol);
+        // REDUCE consumes the callable and its argument tuple. Only a real
+        // call to numpy._core.multiarray._reconstruct starts an array state.
+        let reconstructed = op.code == b'R'
+            && matches!(self.operands.as_slice(), [.., (Symbol::Reconstruct, _), _]);
+        let malformed = reconstructed && self.current != Symbol::ReconstructArgs;
+        self.current = symbol;
         self.tuple_value = self.tuple_value(op.code, slot);
         let abandoned = self.advance_array(op, symbol);
-        let reconstructed = self
-            .reconstruction
-            .advance(op, symbol, self.tuple_value.as_deref());
-        if matches!(self.reconstruction.stage, ReconstructStage::Arguments) {
-            self.recent[1] = Symbol::ReconstructArgs;
-        }
-        self.observe_shape(op, symbol, reconstructed, slot);
-        error.or(abandoned.then_some("invalid ndarray dtype operand"))
+        self.observe_shape(op, symbol, reconstructed && !malformed, slot);
+        error
+            .or(malformed.then_some("invalid ndarray reconstruction"))
+            .or(abandoned.then_some("invalid ndarray dtype operand"))
     }
 
-    fn state_version_error(&self, code: u8, symbol: Symbol) -> Option<&'static str> {
+    fn state_error(&self, code: u8, symbol: Symbol) -> Option<&'static str> {
         if !matches!(
             self.prefix,
             ShapePrefix::AfterReduce | ShapePrefix::ArrayMark
-        ) || !self.dimensions.is_empty()
-            || code == OP_MARK
+        ) || code == OP_MARK
         {
             return None;
         }
-        (symbol != Symbol::Integer(1)).then_some("unsupported ndarray state version")
+        if self.dimensions.is_empty() {
+            return (symbol != Symbol::Integer(1)).then_some("unsupported ndarray state version");
+        }
+        // Integer operands (including memo reads) are dimensions only once
+        // a tuple closes. A dtype cannot directly follow a bare integer.
+        (matches!(self.dimensions.as_slice(), [Some(1), Some(_), ..])
+            && matches!(
+                symbol,
+                Symbol::Numpy | Symbol::Constructor | Symbol::Dtype(_)
+            ))
+        .then_some("unrecognized ndarray shape operand")
     }
 
     fn advance_array(&mut self, op: Instruction<'_>, symbol: Symbol) -> bool {
@@ -245,7 +277,7 @@ impl Metadata {
         }
     }
 
-    pub fn symbol(&self, op: Instruction<'_>, slot: Option<usize>) -> Result<Symbol> {
+    pub fn symbol(&self, op: Instruction<'_>, depth: usize, slot: Option<usize>) -> Result<Symbol> {
         if let Some(slot) = slot {
             return self.memo.get(&slot).copied().ok_or_else(|| {
                 anyhow::anyhow!("unbound pickle memo slot {slot} at {:#x}", op.pos)
@@ -256,9 +288,29 @@ impl Metadata {
         }
         Ok(match op.code {
             0x8c | b'X' | 0x8d => string_symbol(op.data),
-            OP_STACK_GLOBAL => global_symbol(self.recent),
+            OP_STACK_GLOBAL => match self.operands.as_slice() {
+                [.., (module, _), (name, _)] => global_symbol([*module, *name]),
+                _ => Symbol::Other,
+            },
+            OP_TUPLE3 | OP_TUPLE => match &self.operands[depth - 1..] {
+                [
+                    (Symbol::Ndarray, _),
+                    (_, shape),
+                    (
+                        Symbol::Bytes {
+                            type_code: true, ..
+                        },
+                        _,
+                    ),
+                ] if shape.as_deref() == Some(&[0]) => Symbol::ReconstructArgs,
+                _ => Symbol::Other,
+            },
             b'c' => direct_global_symbol(op.data),
-            b'C' | b'B' | 0x8e if op.data == b"b" => Symbol::ReconstructTypeCode,
+            b'C' | b'B' | 0x8e => Symbol::Bytes {
+                offset: (op.end - op.data.len()) as u64,
+                nbytes: op.data.len() as u64,
+                type_code: op.data == b"b",
+            },
             _ => Symbol::Other,
         })
     }
@@ -332,91 +384,7 @@ impl Metadata {
     }
 
     pub fn has_constructor(&self) -> bool {
-        self.recent[1] == Symbol::Constructor
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-enum ReconstructStage {
-    #[default]
-    Other,
-    Callable,
-    Module,
-    ClassName,
-    PoppedName,
-    Class,
-    PlaceholderMark,
-    Zero,
-    Shape,
-    TypeCode,
-    Arguments,
-}
-
-#[derive(Default)]
-struct Reconstruction {
-    stage: ReconstructStage,
-    marked: bool,
-}
-
-impl Reconstruction {
-    fn advance(&mut self, op: Instruction<'_>, symbol: Symbol, tuple: Option<&[i64]>) -> bool {
-        use ReconstructStage::*;
-        let is_ndarray = matches!((self.stage, op.code), (Arguments, b'R'));
-        self.stage = match (self.stage, symbol) {
-            (_, Symbol::Reconstruct) => {
-                self.marked = false;
-                Callable
-            }
-            (Callable, Symbol::Numpy) => Module,
-            (Module, Symbol::NdarrayName) => ClassName,
-            (Callable | ClassName, Symbol::Ndarray) => Class,
-            (Shape, Symbol::ReconstructTypeCode) => TypeCode,
-            (Callable, Symbol::ReconstructArgs) => Arguments,
-            _ => self.advance_opcode(op, symbol, tuple),
-        };
-        is_ndarray
-    }
-
-    fn advance_opcode(
-        &mut self,
-        op: Instruction<'_>,
-        symbol: Symbol,
-        tuple: Option<&[i64]>,
-    ) -> ReconstructStage {
-        use ReconstructStage::*;
-        match (self.stage, op.code) {
-            (ClassName, b'0') => PoppedName,
-            (PoppedName, b'0') => Callable,
-            (Callable, OP_MARK) if !self.marked => {
-                self.marked = true;
-                Callable
-            }
-            (Class | Zero | PlaceholderMark, _) => self.advance_placeholder(op, symbol, tuple),
-            (TypeCode, _) if op.code == self.tuple_close() => Arguments,
-            _ => Other,
-        }
-    }
-
-    fn advance_placeholder(
-        &self,
-        op: Instruction<'_>,
-        symbol: Symbol,
-        tuple: Option<&[i64]>,
-    ) -> ReconstructStage {
-        use ReconstructStage::*;
-        match (self.stage, op.code, tuple) {
-            (Class, OP_MARK, _) => PlaceholderMark,
-            (Class, _, _) if symbol == Symbol::Integer(0) => Zero,
-            (Zero, OP_TUPLE1, _) => Shape,
-            (PlaceholderMark, OP_TUPLE, Some([0])) => Shape,
-            (PlaceholderMark, _, _) if symbol == Symbol::Integer(0) => PlaceholderMark,
-            (Class, b'g' | OP_BINGET | OP_LONG_BINGET, Some([0])) => Shape,
-            _ => Other,
-        }
-    }
-
-    fn tuple_close(&self) -> u8 {
-        if self.marked { OP_TUPLE } else { OP_TUPLE3 }
+        self.current == Symbol::Constructor
     }
 }
 
