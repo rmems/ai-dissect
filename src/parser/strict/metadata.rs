@@ -28,6 +28,9 @@ pub(super) enum Symbol {
         type_code: bool,
     },
     ReconstructArgs,
+    Qw8Module,
+    Qw8ClassName,
+    Qw8ClassTag,
     Boolean(bool),
     Integer(i64),
     Constructor,
@@ -134,7 +137,7 @@ pub(super) struct Metadata {
     tuple_value: Option<Rc<[i64]>>,
     prefix: ShapePrefix,
     pub array: Option<ArrayShape>,
-    awaiting_state: Option<usize>,
+    awaiting_states: Vec<usize>,
 }
 
 impl Metadata {
@@ -190,7 +193,7 @@ impl Metadata {
             && matches!(self.operands.as_slice(), [.., (Symbol::Reconstruct, _), _]);
         let malformed = reconstructed && self.current != Symbol::ReconstructArgs;
         if reconstructed && !malformed {
-            self.awaiting_state = Some(op.pos);
+            self.awaiting_states.push(op.pos);
         }
         self.current = symbol;
         self.tuple_value = self.tuple_value(op.code, slot);
@@ -395,11 +398,11 @@ impl Metadata {
     }
 
     pub fn finish_ndarray_state(&mut self) {
-        self.awaiting_state = None;
+        self.awaiting_states.pop();
     }
 
-    pub fn awaiting_ndarray_state(&self) -> Option<usize> {
-        self.awaiting_state
+    pub fn awaiting_ndarray_states(&self) -> &[usize] {
+        &self.awaiting_states
     }
 }
 
@@ -418,6 +421,7 @@ fn global_symbol(names: [Symbol; 2]) -> Symbol {
         [Symbol::Numpy, Symbol::DtypeName] => Symbol::Constructor,
         [Symbol::Numpy, Symbol::NdarrayName] => Symbol::Ndarray,
         [Symbol::Multiarray, Symbol::ReconstructName] => Symbol::Reconstruct,
+        [Symbol::Qw8Module, Symbol::Qw8ClassName] => Symbol::Qw8ClassTag,
         _ => Symbol::Other,
     }
 }
@@ -448,6 +452,8 @@ fn string_symbol(data: &[u8]) -> Symbol {
         b"ndarray" => Symbol::NdarrayName,
         b"numpy.core.multiarray" | b"numpy._core.multiarray" => Symbol::Multiarray,
         b"_reconstruct" => Symbol::ReconstructName,
+        b"__main__" => Symbol::Qw8Module,
+        b"QuantizedWeight8bit" => Symbol::Qw8ClassName,
         b"<" => Symbol::LittleEndian,
         b"|" => Symbol::ByteOrderIndependent,
         b"f4" => Symbol::DtypeArg(Dtype::Supported(TensorDType::F32)),

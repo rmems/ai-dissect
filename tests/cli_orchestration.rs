@@ -1374,6 +1374,75 @@ fn strict_accepts_textual_integer_metadata_operands() {
 }
 
 #[test]
+fn strict_ignores_wrapper_signatures_inside_byte_operands() {
+    let fixture = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let mut array = fixture[11..fixture.len() - 1].to_vec();
+    replace_fixture_bytes(&mut array, b"\x8c\x02f4", b"\x8c\x02i1");
+    replace_fixture_bytes(&mut array, b"\x8c\x01<", b"\x8c\x01|");
+    replace_fixture_bytes(&mut array, b"K\x02K\x04\x86", b"K\x08K\x04\x86");
+    let mut body = b"(C\x21\x8c\x08__main__\x94\x8c\x13QuantizedWeight8bit\x94".to_vec();
+    body.extend_from_slice(&array);
+    body.extend_from_slice(b"t.");
+    let output = strict_fixture(&framed_pickle(&[&body]));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!stdout.contains("quant.weight"), "{stdout}");
+    assert!(stdout.contains("tensor"), "{stdout}");
+}
+
+#[test]
+fn strict_reports_an_earlier_reconstruction_missing_its_state() {
+    let fixture = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let body = &fixture[11..fixture.len() - 1];
+    let reconstruct_end = body
+        .windows(2)
+        .position(|window| window == b"R\x94")
+        .expect("reconstruct REDUCE")
+        + 2;
+    let mut packed = b"(".to_vec();
+    packed.extend_from_slice(&body[..reconstruct_end]);
+    packed.extend_from_slice(b"(K\x011");
+    packed.extend_from_slice(body);
+    packed.extend_from_slice(b"t.");
+    let output = strict_fixture(&framed_pickle(&[&packed]));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("incomplete ndarray state"), "{stderr}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("(2, 4)"));
+}
+
+#[test]
+fn strict_validates_resolved_dtype_state_integer_fields() {
+    let valid = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let mut invalid = valid[11..].to_vec();
+    replace_fixture_bytes(&mut invalid, b"K\x00t\x94b\x89C", b"Iabc\nt\x94b\x89C");
+    let output = strict_fixture(&framed_pickle(&[&invalid]));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("malformed dtype state tuple or BUILD"),
+        "{stderr}"
+    );
+
+    let mut first = valid.clone();
+    replace_fixture_bytes(&mut first, b"K\x00t\x94b\x89C", b"K\x00q\xfbt\x94b\x89C");
+    let mut second = valid;
+    replace_fixture_bytes(&mut second, b"K\x00t\x94b\x89C", b"h\xfbt\x94b\x89C");
+    let output = strict_fixture(&pack_two_fixture_tensors(&first, &second));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout.matches("(2, 4)").count(), 2, "{stdout}");
+}
+
+#[test]
 fn planning_commands_fail_closed_against_hex_fixture() {
     let ckpt = write_hex_checkpoint("cli-orch-plan");
     let ckpt_s = utf8(&ckpt);

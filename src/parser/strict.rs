@@ -13,8 +13,8 @@ use anyhow::{Result, bail, ensure};
 use self::metadata::{ArrayShape, Dtype, Field, Metadata, Symbol};
 use self::opcodes::{Instruction, MemoOp};
 use super::{
-    AnchorSource, DtypeAnchor, DtypeAnchorScan, OP_BININT, OP_BININT1, OP_BININT2, OP_MARK,
-    OP_NEWFALSE, OP_NEWTRUE, OP_SHORT_BINUNICODE, OP_TUPLE, OP_TUPLE3, SkippedAnchor, TensorDType,
+    AnchorSource, DtypeAnchor, DtypeAnchorScan, OP_MARK, OP_NEWFALSE, OP_NEWTRUE,
+    OP_SHORT_BINUNICODE, OP_TUPLE, OP_TUPLE3, SkippedAnchor, TensorDType,
 };
 
 pub(super) fn scan_dtype_anchors(bytes: &[u8], scan: &mut DtypeAnchorScan) -> Result<()> {
@@ -24,10 +24,11 @@ pub(super) fn scan_dtype_anchors(bytes: &[u8], scan: &mut DtypeAnchorScan) -> Re
         scan.skipped
             .push(pending.failure("incomplete ndarray state"));
         scanner.metadata.finish_ndarray_state();
-    } else if scan.skipped.is_empty()
-        && let Some(pos) = scanner.metadata.awaiting_ndarray_state()
-    {
-        skip(scan, pos, "incomplete ndarray state");
+    } else if scan.skipped.is_empty() {
+        let incomplete = scanner.metadata.awaiting_ndarray_states().to_vec();
+        for pos in incomplete {
+            skip(scan, pos, "incomplete ndarray state");
+        }
     }
     if let Some(dtype) = scanner.dtype.filter(|dtype| dtype.array.is_some()) {
         skip(scan, dtype.pos, "incomplete dtype state");
@@ -61,6 +62,9 @@ impl Scanner {
             _ => None,
         };
         let symbol = self.metadata.symbol(op, depth, slot)?;
+        if symbol == Symbol::Qw8ClassTag {
+            scan.qw8_sites.push(op.pos);
+        }
         let built_dtype = self.step(op, symbol, scan);
         if let Some(error) = self.metadata.observe(op, symbol, slot) {
             skip(scan, op.pos, error);
@@ -219,7 +223,7 @@ impl PendingDtype {
     fn advance(&mut self, op: Instruction<'_>, symbol: Symbol) -> Result<bool> {
         let Some(&expected) = POSTAMBLE.get(self.index) else {
             let index = self.index - POSTAMBLE.len();
-            let complete = dtype_tuple_complete(index, op.code)?;
+            let complete = dtype_tuple_complete(index, op.code, symbol)?;
             if index == 1 && symbol != Symbol::Integer(3) {
                 self.dtype = Dtype::InvalidVersion;
             }
@@ -327,14 +331,11 @@ impl PendingTensor {
 
 // Primitive NumPy dtype state: (version, byte order, subarray, names,
 // fields, item size, alignment, flags). Only its own BUILD can close it.
-fn dtype_tuple_complete(index: usize, code: u8) -> Result<bool> {
+fn dtype_tuple_complete(index: usize, code: u8, symbol: Symbol) -> Result<bool> {
     let valid = match index {
         0 => code == OP_MARK,
         1 => true, // The caller checks the resolved version.
-        6..=8 => matches!(
-            code,
-            OP_BININT | OP_BININT1 | OP_BININT2 | b'I' | b'L' | 0x8a | 0x8b
-        ),
+        6..=8 => matches!(symbol, Symbol::Integer(_)),
         // The caller validates the resolved operand, including memo lookups.
         2 => true,
         3..=5 => code == b'N',

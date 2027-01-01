@@ -179,6 +179,7 @@ fn extract_tensors_from_anchors(
     bytes: &[u8],
     scan: DtypeAnchorScan,
 ) -> ShardDissection {
+    let qw8_sites = scan.qw8_sites;
     let mut anchors = scan.anchors;
     anchors.sort_by_key(|a| a.tag_pos);
 
@@ -203,7 +204,6 @@ fn extract_tensors_from_anchors(
     }
     skipped_anchors.sort_by_key(|skip| skip.byte_offset);
 
-    let qw8_sites = find_qw8_sites(bytes);
     assign_qw8_roles(&mut located, &qw8_sites);
     located.sort_by_key(|(position, _)| *position);
     let tensors = located.into_iter().map(|(_, tensor)| tensor).collect();
@@ -239,6 +239,7 @@ enum AnchorSource {
 struct DtypeAnchorScan {
     anchors: Vec<DtypeAnchor>,
     skipped: Vec<SkippedAnchor>,
+    qw8_sites: Vec<usize>,
 }
 
 fn scan_dtype_anchors(bytes: &[u8]) -> DtypeAnchorScan {
@@ -267,6 +268,7 @@ fn scan_dtype_anchors(bytes: &[u8]) -> DtypeAnchorScan {
     DtypeAnchorScan {
         anchors,
         skipped: malformed_postambles,
+        qw8_sites: find_qw8_sites(bytes),
     }
 }
 
