@@ -32,6 +32,7 @@ pub(super) enum Symbol {
     Qw8ClassName,
     Qw8ClassTag,
     Boolean(bool),
+    None,
     Integer(i64),
     Constructor,
     Dtype(Dtype),
@@ -100,8 +101,8 @@ impl ArrayShape {
             (Field::Module, _, Symbol::DtypeName) => Field::Name,
             (Field::Name, b'0', _) => Field::PoppedName,
             (Field::PoppedName, b'0', _) => Field::PoppedModule,
-            (Field::Name, _, Symbol::Other) => Field::DamagedConstructor,
             (Field::Name | Field::PoppedModule, _, Symbol::Constructor) => Field::Constructor,
+            (Field::Name, _, _) => Field::DamagedConstructor,
             _ => return false,
         };
         true
@@ -291,6 +292,9 @@ impl Metadata {
                 anyhow::anyhow!("unbound pickle memo slot {slot} at {:#x}", op.pos)
             });
         }
+        if let (b'I', Some(boolean)) = (op.code, legacy_boolean(op.data)) {
+            return Ok(Symbol::Boolean(boolean));
+        }
         if let Some(value) = integer(op) {
             return Ok(Symbol::Integer(value));
         }
@@ -298,6 +302,7 @@ impl Metadata {
             0x8c | b'X' | 0x8d => string_symbol(op.data),
             OP_NEWTRUE => Symbol::Boolean(true),
             OP_NEWFALSE => Symbol::Boolean(false),
+            b'N' => Symbol::None,
             OP_STACK_GLOBAL => match self.operands.as_slice() {
                 [.., (module, _), (name, _)] => global_symbol([*module, *name]),
                 _ => Symbol::Other,
@@ -488,13 +493,19 @@ fn integer(op: Instruction<'_>) -> Option<i64> {
             .trim_end()
             .parse::<i64>()
             .ok(),
-        b'L' => std::str::from_utf8(op.data)
-            .ok()?
-            .trim_end()
-            .strip_suffix('L')?
-            .parse::<i64>()
-            .ok(),
+        b'L' => {
+            let text = std::str::from_utf8(op.data).ok()?.trim_end();
+            text.strip_suffix('L').unwrap_or(text).parse::<i64>().ok()
+        }
         0x8a | 0x8b => long_dimension(op.data),
+        _ => None,
+    }
+}
+
+fn legacy_boolean(data: &[u8]) -> Option<bool> {
+    match std::str::from_utf8(data).ok()?.trim_end() {
+        "00" => Some(false),
+        "01" => Some(true),
         _ => None,
     }
 }

@@ -62,7 +62,7 @@ impl Scanner {
             _ => None,
         };
         let symbol = self.metadata.symbol(op, depth, slot)?;
-        if symbol == Symbol::Qw8ClassTag {
+        if symbol == Symbol::Qw8ClassTag && op.code == super::OP_STACK_GLOBAL {
             scan.qw8_sites.push(op.pos);
         }
         let built_dtype = self.step(op, symbol, scan);
@@ -338,7 +338,7 @@ fn dtype_tuple_complete(index: usize, code: u8, symbol: Symbol) -> Result<bool> 
         6..=8 => matches!(symbol, Symbol::Integer(_)),
         // The caller validates the resolved operand, including memo lookups.
         2 => true,
-        3..=5 => code == b'N',
+        3..=5 => symbol == Symbol::None,
         9 => code == OP_TUPLE,
         10 => code == b'b',
         _ => false,

@@ -1352,7 +1352,7 @@ fn strict_rejects_a_reconstructed_ndarray_without_state() {
 #[test]
 fn strict_accepts_textual_integer_metadata_operands() {
     let valid = decode_hex_fixture(PARSER_HEX_FIXTURE);
-    for shape in [&b"I2\nI4\n\x86"[..], b"L2L\nL4L\n\x86"] {
+    for shape in [&b"I2\nI4\n\x86"[..], b"L2L\nL4L\n\x86", b"L2\nL4\n\x86"] {
         let mut body = valid[11..].to_vec();
         replace_fixture_bytes(&mut body, b"K\x02K\x04\x86", shape);
         let output = strict_fixture(&framed_pickle(&[&body]));
@@ -1442,6 +1442,64 @@ fn strict_validates_resolved_dtype_state_integer_fields() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(stdout.matches("(2, 4)").count(), 2, "{stdout}");
+}
+
+#[test]
+fn strict_accepts_memoized_dtype_nones_and_protocol0_booleans() {
+    let valid = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let mut memoized_nones = valid[11..].to_vec();
+    replace_fixture_bytes(&mut memoized_nones, b"\x94NNNJ", b"\x94Nq\xfah\xfah\xfaJ");
+    let output = strict_fixture(&framed_pickle(&[&memoized_nones]));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("(2, 4)"));
+
+    let mut booleans = valid[11..].to_vec();
+    replace_fixture_bytes(&mut booleans, b"\x89\x88\x87", b"I00\nI01\n\x87");
+    let output = strict_fixture(&framed_pickle(&[&booleans]));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("(2, 4)"));
+}
+
+#[test]
+fn strict_rejects_invalid_unicode_operand_encoding() {
+    let valid = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let mut body = valid[11..valid.len() - 1].to_vec();
+    body.extend_from_slice(b"\x8c\x01\xff\x86.");
+    let output = strict_fixture(&framed_pickle(&[&body]));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("invalid Unicode operand encoding"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn strict_ignores_a_popped_wrapper_class_reference() {
+    let fixture = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let mut array = fixture[11..].to_vec();
+    replace_fixture_bytes(&mut array, b"\x8c\x02f4", b"\x8c\x02i1");
+    replace_fixture_bytes(&mut array, b"\x8c\x01<", b"\x8c\x01|");
+    replace_fixture_bytes(&mut array, b"K\x02K\x04\x86", b"K\x08K\x04\x86");
+    let mut body = b"c__main__\nQuantizedWeight8bit\n0".to_vec();
+    body.extend_from_slice(&array);
+    let output = strict_fixture(&framed_pickle(&[&body]));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!stdout.contains("quant.weight"), "{stdout}");
+    assert!(stdout.contains("tensor"), "{stdout}");
 }
 
 #[test]

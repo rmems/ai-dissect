@@ -173,6 +173,9 @@ fn instruction(bytes: &[u8], pos: usize, frame_end: Option<usize>) -> Result<Ins
         bail!("pickle opcode at {pos:#x} crosses its FRAME boundary");
     }
     let data = bytes.get(start..end).context("truncated pickle operand")?;
+    if matches!(code, 0x8c | b'X' | 0x8d) && std::str::from_utf8(data).is_err() {
+        bail!("invalid Unicode operand encoding at {pos:#x}");
+    }
     Ok(Instruction {
         pos,
         code,
