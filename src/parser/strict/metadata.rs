@@ -483,9 +483,15 @@ fn integer(op: Instruction<'_>) -> Option<i64> {
         OP_BININT1 => Some(i64::from(op.data[0])),
         OP_BININT2 => Some(i64::from(u16::from_le_bytes(op.data.try_into().unwrap()))),
         OP_BININT => Some(i64::from(i32::from_le_bytes(op.data.try_into().unwrap()))),
-        b'I' | b'L' => std::str::from_utf8(op.data)
+        b'I' => std::str::from_utf8(op.data)
             .ok()?
             .trim_end()
+            .parse::<i64>()
+            .ok(),
+        b'L' => std::str::from_utf8(op.data)
+            .ok()?
+            .trim_end()
+            .strip_suffix('L')?
             .parse::<i64>()
             .ok(),
         0x8a | 0x8b => long_dimension(op.data),

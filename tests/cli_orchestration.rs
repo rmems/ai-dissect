@@ -1352,15 +1352,17 @@ fn strict_rejects_a_reconstructed_ndarray_without_state() {
 #[test]
 fn strict_accepts_textual_integer_metadata_operands() {
     let valid = decode_hex_fixture(PARSER_HEX_FIXTURE);
-    let mut body = valid[11..].to_vec();
-    replace_fixture_bytes(&mut body, b"K\x02K\x04\x86", b"I2\nI4\n\x86");
-    let output = strict_fixture(&framed_pickle(&[&body]));
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("(2, 4)"));
+    for shape in [&b"I2\nI4\n\x86"[..], b"L2L\nL4L\n\x86"] {
+        let mut body = valid[11..].to_vec();
+        replace_fixture_bytes(&mut body, b"K\x02K\x04\x86", shape);
+        let output = strict_fixture(&framed_pickle(&[&body]));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("(2, 4)"));
+    }
 
     let mut body = valid[11..].to_vec();
     replace_fixture_bytes(&mut body, b"R\x94(K\x01", b"R\x94(I1\n");
