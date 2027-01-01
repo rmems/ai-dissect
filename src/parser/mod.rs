@@ -49,6 +49,8 @@ use memmap2::Mmap;
 
 use crate::schema::{TensorDType, TensorRole, TensorShape};
 
+mod strict;
+
 // --- Pickle protocol 4 opcodes we touch ------------------------------------
 
 const OP_PROTO: u8 = 0x80;
@@ -127,16 +129,39 @@ pub fn dissect_shard(path: &Path) -> Result<Vec<RawTensor>> {
 
 /// Extract tensors and return structured records for every skipped anchor.
 pub fn dissect_shard_with_diagnostics(path: &Path) -> Result<ShardDissection> {
+    let bytes = map_shard(path)?;
+    Ok(extract_tensors_from_anchors(
+        path,
+        &bytes,
+        scan_dtype_anchors(&bytes),
+    ))
+}
+
+/// Completed tensor rows can be recovered before a structural error interrupts the scan.
+pub struct StrictShardDissection {
+    pub parsed: ShardDissection,
+    pub stream_error: Option<anyhow::Error>,
+}
+
+/// Check opcode and ndarray boundaries without executing the pickle.
+/// Rows follow ndarray order even when payload bytes refer to earlier data.
+pub fn dissect_shard_strict(path: &Path) -> Result<StrictShardDissection> {
+    let bytes = map_shard(path)?;
+    let mut scan = DtypeAnchorScan::default();
+    let stream_error = strict::scan_dtype_anchors(&bytes, &mut scan).err();
+    let parsed = extract_tensors_from_anchors(path, &bytes, scan);
+    Ok(StrictShardDissection {
+        parsed,
+        stream_error,
+    })
+}
+
+fn map_shard(path: &Path) -> Result<Mmap> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     // Safety: the file is not mutated while the mmap is live.
     let mm = unsafe { Mmap::map(&file) }.with_context(|| format!("mmap {}", path.display()))?;
-    let bytes: &[u8] = &mm;
-    validate_pickle_proto4(bytes)?;
-    let (tensors, skipped_anchors) = extract_tensors_from_anchors(path, bytes)?;
-    Ok(ShardDissection {
-        tensors,
-        skipped_anchors,
-    })
+    validate_pickle_proto4(&mm)?;
+    Ok(mm)
 }
 
 fn validate_pickle_proto4(bytes: &[u8]) -> Result<()> {
@@ -152,43 +177,69 @@ fn validate_pickle_proto4(bytes: &[u8]) -> Result<()> {
 fn extract_tensors_from_anchors(
     path: &Path,
     bytes: &[u8],
-) -> Result<(Vec<RawTensor>, Vec<SkippedAnchor>)> {
-    let scan = scan_dtype_anchors(bytes);
+    scan: DtypeAnchorScan,
+) -> ShardDissection {
+    let qw8_sites = scan.qw8_sites;
     let mut anchors = scan.anchors;
     anchors.sort_by_key(|a| a.tag_pos);
 
-    let mut tensors: Vec<RawTensor> = Vec::with_capacity(anchors.len());
-    let mut skipped_anchors = scan.malformed_postambles;
-    for anchor in &anchors {
+    let mut located = Vec::with_capacity(anchors.len());
+    let mut skipped_anchors = scan.skipped;
+    for anchor in anchors {
+        let tag_pos = anchor.tag_pos;
+        let verified = matches!(anchor.source, AnchorSource::Verified { .. });
         match extract_tensor(bytes, anchor) {
-            Ok(tensor) => tensors.push(tensor),
-            Err(err) => {
-                record_skipped_anchor(path, &mut skipped_anchors, anchor.tag_pos as u64, &err)
+            Ok(tensor) => {
+                // Strict arrays can reference bytes outside their wrapper.
+                // Raw scans retain their historical payload-based order.
+                let position = if verified {
+                    tag_pos as u64
+                } else {
+                    tensor.offset
+                };
+                located.push((position, tensor));
             }
+            Err(err) => record_skipped_anchor(path, &mut skipped_anchors, tag_pos as u64, &err),
         }
     }
     skipped_anchors.sort_by_key(|skip| skip.byte_offset);
 
-    let qw8_sites = find_qw8_sites(bytes);
-    assign_qw8_roles(&mut tensors, &qw8_sites);
-    tensors.sort_by_key(|tensor| tensor.offset);
-    Ok((tensors, skipped_anchors))
+    assign_qw8_roles(&mut located, &qw8_sites);
+    located.sort_by_key(|(position, _)| *position);
+    let tensors = located.into_iter().map(|(_, tensor)| tensor).collect();
+    ShardDissection {
+        tensors,
+        skipped_anchors,
+    }
 }
 
 // --- Anchor discovery ------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct DtypeAnchor {
-    /// Byte index of the `\x8c\x02XX` short_binunicode naming the dtype.
+    /// Position of the dtype argument or memo reference in this ndarray.
     tag_pos: usize,
-    /// First byte AFTER the 4-byte tag.
-    after_tag: usize,
+    source: AnchorSource,
     dtype: TensorDType,
 }
 
+#[derive(Debug)]
+enum AnchorSource {
+    Raw {
+        after_tag: usize,
+    },
+    Verified {
+        shape: Vec<u64>,
+        offset: u64,
+        nbytes: u64,
+    },
+}
+
+#[derive(Default)]
 struct DtypeAnchorScan {
     anchors: Vec<DtypeAnchor>,
-    malformed_postambles: Vec<SkippedAnchor>,
+    skipped: Vec<SkippedAnchor>,
+    qw8_sites: Vec<usize>,
 }
 
 fn scan_dtype_anchors(bytes: &[u8]) -> DtypeAnchorScan {
@@ -203,7 +254,7 @@ fn scan_dtype_anchors(bytes: &[u8]) -> DtypeAnchorScan {
             if has_dtype_postamble(bytes, after) {
                 anchors.push(DtypeAnchor {
                     tag_pos: pos,
-                    after_tag: after,
+                    source: AnchorSource::Raw { after_tag: after },
                     dtype,
                 });
             } else {
@@ -216,7 +267,8 @@ fn scan_dtype_anchors(bytes: &[u8]) -> DtypeAnchorScan {
     }
     DtypeAnchorScan {
         anchors,
-        malformed_postambles,
+        skipped: malformed_postambles,
+        qw8_sites: find_qw8_sites(bytes),
     }
 }
 
@@ -246,9 +298,19 @@ fn has_dtype_postamble(bytes: &[u8], after_tag: usize) -> bool {
 
 // --- Per-anchor extraction -------------------------------------------------
 
-fn extract_tensor(bytes: &[u8], anchor: &DtypeAnchor) -> Result<RawTensor> {
-    let shape_dims = parse_shape_backward(bytes, anchor.tag_pos)?;
-    let (offset, nbytes) = find_payload_forward(bytes, anchor.after_tag)?;
+fn extract_tensor(bytes: &[u8], anchor: DtypeAnchor) -> Result<RawTensor> {
+    let (shape_dims, offset, nbytes) = match anchor.source {
+        AnchorSource::Raw { after_tag } => {
+            let shape = parse_shape_backward(bytes, anchor.tag_pos)?;
+            let (offset, nbytes) = find_payload_forward(bytes, after_tag)?;
+            (shape, offset, nbytes)
+        }
+        AnchorSource::Verified {
+            shape,
+            offset,
+            nbytes,
+        } => (shape, offset, nbytes),
+    };
     let expected = checked_tensor_nbytes(anchor.dtype, &shape_dims)?;
     if expected != nbytes {
         return Err(anyhow!(
@@ -496,37 +558,24 @@ fn find_qw8_sites(bytes: &[u8]) -> Vec<usize> {
     sites
 }
 
-fn assign_qw8_roles(tensors: &mut [RawTensor], sites: &[usize]) {
+fn assign_qw8_roles(tensors: &mut [(u64, RawTensor)], sites: &[usize]) {
     for (site_index, &site) in sites.iter().enumerate() {
-        let site_u64 = site as u64;
-        let next_site_u64 = sites
+        let end = sites
             .get(site_index + 1)
-            .map(|next| *next as u64)
-            .unwrap_or(u64::MAX);
-        let local = tensors
-            .iter()
-            .enumerate()
-            .filter(|(_, tensor)| tensor.offset >= site_u64 && tensor.offset < next_site_u64)
-            .collect::<Vec<_>>();
-
-        let weight_idx = local
-            .iter()
-            .find(|(_, tensor)| tensor.dtype == TensorDType::I8)
-            .map(|(idx, _)| *idx);
-        let scales_idx = weight_idx.and_then(|weight_idx| {
-            let weight_offset = tensors[weight_idx].offset;
-            local
-                .iter()
-                .find(|(_, tensor)| {
-                    tensor.dtype == TensorDType::F32 && tensor.offset > weight_offset
-                })
-                .map(|(idx, _)| *idx)
-        });
-        if let Some(i) = weight_idx {
-            tensors[i].role = TensorRole::QuantWeight;
-        }
-        if let Some(i) = scales_idx {
-            tensors[i].role = TensorRole::QuantScales;
+            .map_or(u64::MAX, |&next| next as u64);
+        let region = site as u64..end;
+        let Some((weight_pos, weight)) = tensors
+            .iter_mut()
+            .find(|(pos, tensor)| region.contains(pos) && tensor.dtype == TensorDType::I8)
+        else {
+            continue;
+        };
+        weight.role = TensorRole::QuantWeight;
+        let weight_pos = *weight_pos;
+        if let Some((_, scales)) = tensors.iter_mut().find(|(pos, tensor)| {
+            *pos > weight_pos && *pos < end && tensor.dtype == TensorDType::F32
+        }) {
+            scales.role = TensorRole::QuantScales;
         }
     }
 }
@@ -557,9 +606,9 @@ mod tests {
 
         assign_qw8_roles(&mut tensors, &[100, 200]);
 
-        assert_eq!(tensors[0].role, TensorRole::QuantWeight);
-        assert_eq!(tensors[1].role, TensorRole::QuantWeight);
-        assert_eq!(tensors[2].role, TensorRole::QuantScales);
+        assert_eq!(tensors[0].1.role, TensorRole::QuantWeight);
+        assert_eq!(tensors[1].1.role, TensorRole::QuantWeight);
+        assert_eq!(tensors[2].1.role, TensorRole::QuantScales);
     }
 
     #[test]
@@ -568,17 +617,20 @@ mod tests {
 
         assign_qw8_roles(&mut tensors, &[100]);
 
-        assert_eq!(tensors[0].role, TensorRole::Tensor);
-        assert_eq!(tensors[1].role, TensorRole::QuantWeight);
+        assert_eq!(tensors[0].1.role, TensorRole::Tensor);
+        assert_eq!(tensors[1].1.role, TensorRole::QuantWeight);
     }
 
-    fn raw(dtype: TensorDType, offset: u64) -> RawTensor {
-        RawTensor {
-            role: TensorRole::Tensor,
-            dtype,
-            shape: TensorShape::new(vec![1]),
+    fn raw(dtype: TensorDType, offset: u64) -> (u64, RawTensor) {
+        (
             offset,
-            nbytes: dtype.itemsize() as u64,
-        }
+            RawTensor {
+                role: TensorRole::Tensor,
+                dtype,
+                shape: TensorShape::new(vec![1]),
+                offset,
+                nbytes: dtype.itemsize() as u64,
+            },
+        )
     }
 }

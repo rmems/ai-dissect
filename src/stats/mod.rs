@@ -859,7 +859,6 @@ fn clamp01(v: f64) -> f64 {
 mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use crate::schema::{
@@ -1020,7 +1019,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn run_shard_cache_vmsize_helper_subprocess() -> std::process::Output {
-        Command::new("cargo")
+        std::process::Command::new("cargo")
             .current_dir(env!("CARGO_MANIFEST_DIR"))
             .args([
                 "test",

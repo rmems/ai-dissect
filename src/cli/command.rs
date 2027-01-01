@@ -40,6 +40,9 @@ pub enum Command {
         /// Filename prefix filter.
         #[arg(long, default_value = "tensor")]
         prefix: String,
+        /// Fail if any shard selected by the prefix and limit cannot be parsed.
+        #[arg(long)]
+        require_all_shards: bool,
     },
     /// Build a full inventory of a checkpoint directory: parse, classify,
     /// group by block, and optionally export JSON and Markdown.
@@ -285,7 +288,8 @@ impl Command {
                 path,
                 limit,
                 prefix,
-            } => super::dissect::run_dissect(&path, limit, &prefix),
+                require_all_shards,
+            } => super::dissect::run_dissect(&path, limit, &prefix, require_all_shards),
             Command::Inventory {
                 scan,
                 family,
