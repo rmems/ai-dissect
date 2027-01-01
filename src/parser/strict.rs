@@ -110,17 +110,24 @@ impl Scanner {
             self.metadata.array = None;
             skip(scan, op.pos, "invalid dtype constructor");
         } else if self.metadata.has_constructor() {
-            self.read_dtype_argument(op, scan);
+            self.read_dtype_argument(op, symbol, scan);
         }
     }
 
-    fn read_dtype_argument(&mut self, op: Instruction<'_>, scan: &mut DtypeAnchorScan) {
+    fn read_dtype_argument(
+        &mut self,
+        op: Instruction<'_>,
+        symbol: Symbol,
+        scan: &mut DtypeAnchorScan,
+    ) {
         let array = self
             .metadata
             .array
             .take()
             .filter(|array| array.field == Field::Constructor);
-        if is_dtype_name(op.code) {
+        if let Symbol::DtypeArg(dtype) = symbol {
+            self.dtype = Some(PendingDtype::with_dtype(op.pos, dtype, array));
+        } else if is_dtype_name(op.code) {
             self.dtype = Some(PendingDtype::new(op, array));
         } else if array.is_some() {
             skip(scan, op.pos, "expected a Unicode dtype argument");
@@ -171,8 +178,12 @@ impl PendingDtype {
             b"i1" => Dtype::Supported(TensorDType::I8),
             _ => Dtype::Unsupported,
         };
+        Self::with_dtype(op.pos, dtype, array)
+    }
+
+    fn with_dtype(pos: usize, dtype: Dtype, array: Option<ArrayShape>) -> Self {
         Self {
-            pos: op.pos,
+            pos,
             dtype,
             array,
             index: 0,

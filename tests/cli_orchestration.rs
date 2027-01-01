@@ -597,6 +597,39 @@ fn strict_resolves_memoized_state_versions() {
 }
 
 #[test]
+fn strict_accepts_a_memoized_first_shape_dimension() {
+    let valid = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let mut body = valid[11..].to_vec();
+    // Slot 250 memoizes the ndarray state version (1), reused as the first dim.
+    replace_fixture_bytes(&mut body, b"R\x94(K\x01", b"R\x94(K\x01q\xfa");
+    replace_fixture_bytes(&mut body, b"K\x02K\x04\x86", b"h\xfaK\x08\x86");
+    let output = strict_fixture(&framed_pickle(&[&body]));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("(1, 8)"), "{stdout}");
+}
+
+#[test]
+fn strict_accepts_a_memoized_dtype_argument_name() {
+    let first = decode_hex_fixture(PARSER_HEX_FIXTURE);
+    let mut second = first.clone();
+    // Slot 13 holds the first tensor's "f4" dtype argument string.
+    replace_fixture_bytes(&mut second, b"\x8c\x02f4", b"h\x0d");
+    let output = strict_fixture(&pack_two_fixture_tensors(&first, &second));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout.matches("(2, 4)").count(), 2, "{stdout}");
+}
+
+#[test]
 fn strict_reports_a_large_dimension_on_a_zero_element_array() {
     let valid = decode_hex_fixture(PARSER_HEX_FIXTURE);
     let mut body = valid[11..].to_vec();

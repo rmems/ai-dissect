@@ -27,6 +27,7 @@ pub(super) enum Symbol {
     Integer(i64),
     Constructor,
     Dtype(Dtype),
+    DtypeArg(Dtype),
     LittleEndian,
     ByteOrderIndependent,
     #[default]
@@ -211,7 +212,7 @@ impl Metadata {
     ) {
         if let Some(shape) = self
             .decode_shape(op.code)
-            .or_else(|| self.referenced_shape(op, slot))
+            .or_else(|| self.referenced_shape(op, symbol, slot))
         {
             self.array = Some(shape);
         }
@@ -305,11 +306,17 @@ impl Metadata {
         })
     }
 
-    fn referenced_shape(&self, op: Instruction<'_>, slot: Option<usize>) -> Option<ArrayShape> {
+    fn referenced_shape(
+        &self,
+        op: Instruction<'_>,
+        symbol: Symbol,
+        slot: Option<usize>,
+    ) -> Option<ArrayShape> {
         if !matches!(
             self.prefix,
             ShapePrefix::AfterReduce | ShapePrefix::ArrayMark
         ) || self.dimensions != [Some(1)]
+            || matches!(symbol, Symbol::Integer(_))
             || (slot.is_none() && !is_noninteger_literal(op.code))
         {
             return None;
@@ -460,6 +467,8 @@ fn string_symbol(data: &[u8]) -> Symbol {
         b"_reconstruct" => Symbol::ReconstructName,
         b"<" => Symbol::LittleEndian,
         b"|" => Symbol::ByteOrderIndependent,
+        b"f4" => Symbol::DtypeArg(Dtype::Supported(TensorDType::F32)),
+        b"i1" => Symbol::DtypeArg(Dtype::Supported(TensorDType::I8)),
         _ => Symbol::Other,
     }
 }
