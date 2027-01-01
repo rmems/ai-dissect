@@ -446,7 +446,12 @@ fn is_integer_operand(code: u8) -> bool {
 }
 
 fn is_noninteger_literal(code: u8) -> bool {
-    matches!(code, b'N' | b'C' | b'B' | b'X' | b'G' | b']' | 0x88..=0x89 | 0x8c..=0x8e)
+    // Keep invalid dimensions in their operand positions through the tuple close.
+    matches!(code,
+        b'N' | b'F' | b'G' | 0x88..=0x89 // None, floats and booleans
+        | b']' | b'}' | 0x8f // empty list, dict and set
+        | b'C' | b'B' | b'S' | b'T' | b'U' | b'V' | b'X' | 0x8c..=0x8e // bytes and strings
+    )
 }
 
 fn integer(op: Instruction<'_>) -> Option<i64> {
